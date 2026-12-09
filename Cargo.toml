@@ -21,7 +21,7 @@ ovonas-common = { path = "../ovonas-common" }
 ovonas-rpc = { path = "../ovonas-rpc" }
 axum = "0.8"
 # `util` 仅用于测试里的 `ServiceExt::oneshot`；对发布产物的体积没有影响。
-tower = "0.5"
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["trace", "fs", "cors", "limit"] }
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono", "uuid", "migrate", "macros"], default-features = false }
 serde = { version = "1", features = ["derive"] }
