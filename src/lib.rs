@@ -4,7 +4,8 @@
 //! - [`app`]：`AppState`、路由装配、审计中间件、静态资源托管；
 //! - [`api`]：`/api/v1` 的 handler 与 DTO；
 //! - [`session`]：会话表、Cookie、Argon2id、登录限速；
-//! - [`tasks`]：任务持久化状态机与重启恢复；
+//! - [`tasks`]：任务持久化状态机、执行器与重启恢复；
+//! - [`storage`]：存储池记录、计划编排与任务载荷；
 //! - [`audit`]：审计事件写入（只追加）；
 //! - [`db`]：SQLite 连接、迁移、升级前备份；
 //! - [`error`]：`application/problem+json` 映射；
@@ -21,6 +22,7 @@ pub mod db;
 pub mod error;
 pub mod session;
 pub mod settings;
+pub mod storage;
 pub mod tasks;
 pub mod users;
 

@@ -10,14 +10,26 @@
 //!   天然给出可读的冲突点。代价是每次创建任务多一次写事务，P0 量级完全可以接受。
 //! * 更新使用 `WHERE status = <期望值>` 的乐观并发控制，避免两个请求同时迁移。
 
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
 use chrono::Utc;
+use ovonas_common::audit::{Actor, AuditEvent, AuditOutcome, AuditSource};
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::ids::{AuditId, TaskId, UserId};
+use ovonas_common::rpc::TicketToken;
 use ovonas_common::task::{Task, TaskProgress, TaskStatus};
 use serde_json::Value;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};
 
+pub mod runner;
+
+pub use runner::StorageTaskRunner;
+
+use crate::audit::AuditLog;
 use crate::error::ApiError;
 
 /// 任务列表过滤条件。
@@ -30,18 +42,79 @@ pub struct TaskFilter {
     pub offset: Option<i64>,
 }
 
-/// 任务仓库 / 状态机。
+/// 任务执行器返回的 future；`Ok(None)` 表示任务没有结构化结果。
+pub type TaskFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Value>, Problem>> + Send + 'a>>;
+
+/// 任务执行器：把"任务"翻译成一次 Helper RPC 或本地操作（ADR-0004）。
+///
+/// 只有 `TaskManager` 的 worker 会调用它；执行器本身不碰任务状态机，
+/// 也不写数据库（副作用由具体实现决定，例如创建池成功后写池记录）。
+pub trait TaskRunner: std::fmt::Debug + Send + Sync {
+    /// 执行任务。`ticket` 是入队时暂存的一次性授权（**不落库**，重启即失效）。
+    fn run<'a>(&'a self, task: &'a Task, ticket: Option<&'a TicketToken>) -> TaskFuture<'a>;
+}
+
+/// 默认执行器：没有配置执行器时明确失败，而不是静默卡在 queued。
+#[derive(Debug, Default)]
+pub struct NoopRunner;
+
+impl TaskRunner for NoopRunner {
+    fn run<'a>(&'a self, _task: &'a Task, _ticket: Option<&'a TicketToken>) -> TaskFuture<'a> {
+        Box::pin(async {
+            Err(Problem::new(
+                codes::UNAVAILABLE,
+                "没有配置任务执行器，任务无法执行",
+            ))
+        })
+    }
+}
+
+/// worker 共享状态：执行器、唤醒通知、入队时暂存的一次性票据（只存在内存里）。
+#[derive(Debug)]
+struct WorkerShared {
+    runner: Arc<dyn TaskRunner>,
+    notify: tokio::sync::Notify,
+    tickets: Mutex<HashMap<TaskId, TicketToken>>,
+    audit: AuditLog,
+}
+
+/// 任务仓库 / 状态机 / worker。
 #[derive(Debug, Clone)]
 pub struct TaskManager {
     pool: SqlitePool,
+    worker: Arc<WorkerShared>,
+}
+
+/// 取消请求的结果。
+#[derive(Debug, Clone)]
+pub struct CancelOutcome {
+    pub task: Task,
+    /// `true`：排队中的任务被直接取消；`false`：运行中，只记录了"请求取消"。
+    pub cancelled_now: bool,
 }
 
 const COLUMNS: &str = "id, kind, status, target, payload, progress, result, error, owner, audit_id, created_at, updated_at";
 
 impl TaskManager {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: SqlitePool, runner: Arc<dyn TaskRunner>, audit: AuditLog) -> Self {
+        Self {
+            pool,
+            worker: Arc::new(WorkerShared {
+                runner,
+                notify: tokio::sync::Notify::new(),
+                tickets: Mutex::new(HashMap::new()),
+                audit,
+            }),
+        }
+    }
+
+    /// 只写数据库审计的构造器（测试/嵌入式场景）；任务仍需要显式 [`Self::drain`]
+    /// 或 [`Self::spawn_worker`] 才会执行。
+    #[must_use]
+    pub fn with_runner(pool: SqlitePool, runner: Arc<dyn TaskRunner>) -> Self {
+        let audit = AuditLog::new(pool.clone());
+        Self::new(pool, runner, audit)
     }
 
     #[must_use]
@@ -295,6 +368,212 @@ impl TaskManager {
             }
             None => Ok(None),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // 执行器（ADR-0004）
+    // -----------------------------------------------------------------------
+
+    /// 入队并唤醒 worker。`ticket` 只暂存在内存里，**不写库**：
+    /// Core 重启后票据自然失效，任务不会带着过期授权被"自动重试"。
+    pub async fn enqueue(
+        &self,
+        task: &Task,
+        ticket: Option<TicketToken>,
+    ) -> Result<Task, ApiError> {
+        let created = self.create(task).await?;
+        if let Some(ticket) = ticket {
+            self.remember_ticket(created.id, ticket);
+        }
+        self.worker.notify.notify_one();
+        Ok(created)
+    }
+
+    /// 暂存一次性授权（仅供 worker 取用一次）。
+    pub fn remember_ticket(&self, id: TaskId, ticket: TicketToken) {
+        let Ok(mut tickets) = self.worker.tickets.lock() else {
+            return;
+        };
+        tickets.insert(id, ticket);
+    }
+
+    fn take_ticket(&self, id: TaskId) -> Option<TicketToken> {
+        self.worker
+            .tickets
+            .lock()
+            .ok()
+            .and_then(|mut tickets| tickets.remove(&id))
+    }
+
+    /// 启动后台 worker（生产环境在 Core 启动恢复之后调用）。
+    ///
+    /// 返回的 `JoinHandle` 可以直接丢弃（detach）；测试里用 [`Self::drain`] 更好控制。
+    #[must_use]
+    pub fn spawn_worker(&self) -> tokio::task::JoinHandle<()> {
+        let manager = self.clone();
+        tokio::spawn(async move { manager.worker_loop().await })
+    }
+
+    /// worker 主循环：收到通知后把排队任务执行到队列为空。
+    pub async fn worker_loop(&self) {
+        loop {
+            self.worker.notify.notified().await;
+            loop {
+                match self.run_next_queued().await {
+                    Ok(true) => continue,
+                    Ok(false) => break,
+                    Err(error) => {
+                        tracing::error!(error = %error, "任务执行出现内部错误");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 同步执行完当前所有排队任务（测试与嵌入场景用，不启动后台循环）。
+    pub async fn drain(&self) -> Result<usize, ApiError> {
+        let mut executed = 0usize;
+        while self.run_next_queued().await? {
+            executed += 1;
+        }
+        Ok(executed)
+    }
+
+    /// 取出一个 queued 任务并执行；没有可执行任务时返回 `Ok(false)`。
+    async fn run_next_queued(&self) -> Result<bool, ApiError> {
+        let Some(id) = self.next_queued_id().await? else {
+            return Ok(false);
+        };
+        // 乐观迁移：任务可能刚被用户取消，此时 `start` 返回冲突，跳过即可。
+        let task = match self.start(id).await {
+            Ok(task) => task,
+            Err(_) => return Ok(true),
+        };
+
+        let ticket = self.take_ticket(id);
+        let outcome = self.worker.runner.run(&task, ticket.as_ref()).await;
+
+        match outcome {
+            Ok(result) => {
+                let cancel_requested = self.cancel_requested(id).await.unwrap_or(false);
+                let mut result = result.unwrap_or_else(|| serde_json::json!({}));
+                if cancel_requested {
+                    if let Some(object) = result.as_object_mut() {
+                        object.insert("cancel_requested".to_owned(), Value::Bool(true));
+                    }
+                }
+                self.transition_to_terminal(id, TaskStatus::Succeeded, Some(result), None)
+                    .await?;
+                self.audit_task(&task, AuditOutcome::Success, None).await;
+            }
+            Err(problem) => {
+                self.transition_to_terminal(id, TaskStatus::Failed, None, Some(problem.clone()))
+                    .await?;
+                self.audit_task(&task, AuditOutcome::Failure, Some(&problem))
+                    .await;
+            }
+        }
+        Ok(true)
+    }
+
+    async fn next_queued_id(&self) -> Result<Option<TaskId>, ApiError> {
+        let row = sqlx::query(
+            "SELECT id FROM tasks WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ApiError::from)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let id: String = row.try_get("id").map_err(ApiError::from)?;
+        Ok(id.parse::<TaskId>().ok())
+    }
+
+    /// 是否已请求取消。
+    pub async fn cancel_requested(&self, id: TaskId) -> Result<bool, ApiError> {
+        let value: Option<i64> =
+            sqlx::query_scalar("SELECT cancel_requested FROM tasks WHERE id = ?1")
+                .bind(id.to_string())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(ApiError::from)?;
+        Ok(value.unwrap_or(0) != 0)
+    }
+
+    /// 取消任务：queued 直接取消；running 只记录"已请求取消"。
+    ///
+    /// Helper 一旦开始执行命令就无法安全打断（`mkfs` 不能中途停），
+    /// 因此运行中的任务不会被伪装成 `cancelled`（ADR-0004）。
+    pub async fn cancel(&self, id: TaskId) -> Result<CancelOutcome, ApiError> {
+        let task = self.get(id).await?;
+        match task.status {
+            TaskStatus::Queued => {
+                let task = self
+                    .transition_to_terminal(id, TaskStatus::Cancelled, None, None)
+                    .await?;
+                self.audit_task(&task, AuditOutcome::Success, None).await;
+                Ok(CancelOutcome {
+                    task,
+                    cancelled_now: true,
+                })
+            }
+            TaskStatus::Running => {
+                let progress = TaskProgress {
+                    percent: task.progress.as_ref().and_then(|progress| progress.percent),
+                    message: Some(
+                        "已请求取消；Helper 已开始的命令不会被中断，结果仍以实际执行情况为准"
+                            .to_owned(),
+                    ),
+                    stage: Some("cancel_requested".to_owned()),
+                };
+                sqlx::query(
+                    "UPDATE tasks SET cancel_requested = 1, progress = ?1, updated_at = ?2 \
+                     WHERE id = ?3 AND status = 'running'",
+                )
+                .bind(
+                    serde_json::to_string(&progress)
+                        .map_err(|error| ApiError::internal(format!("进度序列化失败：{error}")))?,
+                )
+                .bind(Utc::now().to_rfc3339())
+                .bind(id.to_string())
+                .execute(&self.pool)
+                .await
+                .map_err(ApiError::from)?;
+                let task = self.get(id).await?;
+                self.audit_task(&task, AuditOutcome::Success, None).await;
+                Ok(CancelOutcome {
+                    task,
+                    cancelled_now: false,
+                })
+            }
+            _ => Err(ApiError::conflict(
+                "任务已结束，无法取消",
+                format!("任务 {id} 状态 {}", task.status.as_str()),
+            )),
+        }
+    }
+
+    async fn audit_task(&self, task: &Task, outcome: AuditOutcome, problem: Option<&Problem>) {
+        let mut event = AuditEvent::new(
+            AuditSource::Core,
+            Actor::system(),
+            format!("task.{}", task.kind),
+        )
+        .with_outcome(outcome)
+        .with_detail(serde_json::json!({
+            "task_id": task.id.to_string(),
+            "status": task.status.as_str(),
+            "code": problem.map(|problem| problem.code.clone()),
+        }));
+        if let Some(target) = &task.target {
+            event = event.with_target(target.clone());
+        }
+        if let Some(audit_id) = task.audit_id {
+            event = event.with_request_id(audit_id.to_string());
+        }
+        self.worker.audit.record_lossy(&event).await;
     }
 }
 

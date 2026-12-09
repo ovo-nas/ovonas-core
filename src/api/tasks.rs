@@ -12,13 +12,13 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures_util::stream::{self, Stream};
-use ovonas_common::auth::Permission;
-use ovonas_common::ids::TaskId;
+use ovonas_common::auth::{Permission, Role, allows};
+use ovonas_common::ids::{TaskId, UserId};
 use ovonas_common::task::TaskStatus;
 use serde::Deserialize;
 
 use crate::api::auth::AuthUser;
-use crate::api::dto::{TaskList, TaskView};
+use crate::api::dto::{TaskCancelResult, TaskList, TaskView};
 use crate::app::AppState;
 use crate::error::ApiError;
 use crate::tasks::{TaskFilter, TaskManager};
@@ -200,4 +200,57 @@ struct StreamState {
     started: Instant,
     first: bool,
     finished: bool,
+}
+
+/// `POST /api/v1/tasks/{id}/cancel`
+///
+/// * `queued`：直接取消；
+/// * `running`：只记录"已请求取消"（Helper 已开始的命令不会被中断，ADR-0004）。
+///
+/// 管理员可以取消任何任务；其他角色只能取消自己创建的任务。
+#[utoipa::path(
+    post,
+    path = "/api/v1/tasks/{id}/cancel",
+    tag = "tasks",
+    params(("id" = String, Path, description = "任务 UUID")),
+    responses(
+        (status = 200, description = "取消结果（运行中的任务只会记录请求）", body = TaskCancelResult),
+        (status = 401, description = "未认证", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "无权取消该任务", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 404, description = "任务不存在", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "任务已结束", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+pub async fn cancel_task(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<TaskCancelResult>, ApiError> {
+    auth.require(Permission::SystemView)?;
+    let task_id = id
+        .parse::<TaskId>()
+        .map_err(|_| ApiError::task_not_found(&id))?;
+    let task = state.tasks.get(task_id).await?;
+
+    let is_admin = allows(auth.session.user.role, Permission::StorageDestructive).is_allowed();
+    let is_owner = task.owner == Some(UserId::new(auth.session.user.id));
+    if !is_admin && !is_owner {
+        return Err(ApiError::forbidden(
+            "task.owner",
+            auth.session.user.role.as_str(),
+        ));
+    }
+    if matches!(auth.session.user.role, Role::ReadOnly) && !is_admin {
+        return Err(ApiError::forbidden(
+            "task.cancel",
+            auth.session.user.role.as_str(),
+        ));
+    }
+
+    let outcome = state.tasks.cancel(task_id).await?;
+    Ok(Json(TaskCancelResult {
+        task_id: outcome.task.id.to_string(),
+        status: outcome.task.status.as_str().to_owned(),
+        cancelled: outcome.cancelled_now,
+    }))
 }

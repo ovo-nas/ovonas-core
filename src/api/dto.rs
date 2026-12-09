@@ -802,3 +802,307 @@ pub struct UpdateSettingsStorage {
     #[serde(default)]
     pub strict_pool_root: Option<bool>,
 }
+
+// ---------------------------------------------------------------------------
+// P2 存储（§4 / ADR-0013）
+// ---------------------------------------------------------------------------
+
+/// SMART 摘要。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StorageSmartView {
+    /// `passed` / `failed` / `unknown`。
+    pub health: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature_celsius: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_on_hours: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// 一块块设备的只读视图（字段与 `ovonas_common::rpc::StorageDeviceInfo` 一致）。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StorageDeviceView {
+    pub id: String,
+    /// `/dev/sda`（**仅供展示**，不能作为授权目标）。
+    pub path: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    pub size_bytes: u64,
+    pub kind: String,
+    pub transport: String,
+    /// 完整稳定路径（`/dev/disk/by-id/...`），直接用作授权目标。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stable_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stable_id_kind: Option<String>,
+    /// 设备上现有的文件系统 UUID（用于"显式导入"与创建前的警告）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filesystem_uuid: Option<String>,
+    pub smart: StorageSmartView,
+    pub system_disk: bool,
+    pub locked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_reason: Option<String>,
+    pub mounted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filesystem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_use_by: Option<String>,
+}
+
+impl From<ovonas_common::rpc::StorageDeviceInfo> for StorageDeviceView {
+    fn from(value: ovonas_common::rpc::StorageDeviceInfo) -> Self {
+        Self {
+            id: value.id,
+            path: value.path,
+            name: value.name,
+            model: value.model,
+            serial: value.serial,
+            vendor: value.vendor,
+            size_bytes: value.size_bytes,
+            kind: value.kind,
+            transport: value.transport,
+            stable_id: value.stable_id,
+            stable_id_kind: value.stable_id_kind,
+            filesystem_uuid: value.filesystem_uuid,
+            smart: StorageSmartView {
+                health: value.smart.health,
+                temperature_celsius: value.smart.temperature_celsius,
+                power_on_hours: value.smart.power_on_hours,
+                message: value.smart.message,
+            },
+            system_disk: value.system_disk,
+            locked: value.locked,
+            lock_reason: value.lock_reason,
+            mounted: value.mounted,
+            filesystem: value.filesystem,
+            in_use_by: value.in_use_by,
+        }
+    }
+}
+
+/// `GET /api/v1/storage/devices`
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StorageDeviceList {
+    pub items: Vec<StorageDeviceView>,
+}
+
+/// 计划请求（`POST /storage/pools/plan`）。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StoragePlanRequest {
+    pub name: String,
+    /// `ext4` / `btrfs`。
+    pub filesystem: String,
+    /// 设备稳定标识（`/dev/disk/by-id/...`），禁止 `/dev/sdX`。
+    #[serde(default)]
+    pub devices: Vec<String>,
+    pub mount_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_profile: Option<String>,
+    /// 显式导入时给出；缺省时从设备快照推断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_uuid: Option<String>,
+    /// `create`（默认）/ `import`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// 创建请求：计划字段 + 一次性票据 + 操作摘要。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StorageCreateRequest {
+    pub name: String,
+    pub filesystem: String,
+    #[serde(default)]
+    pub devices: Vec<String>,
+    pub mount_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_profile: Option<String>,
+    /// 一次性授权；缺省时回退到 `X-Ovonas-Ticket` 头（仍然只消费一次）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = Password)]
+    pub ticket: Option<SecretString>,
+    /// `/storage/pools/plan` 返回的摘要；必须与 Core 重建的计划一致。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_digest: Option<String>,
+}
+
+/// 导入请求：与创建相同，额外允许指定已有文件系统 UUID。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StorageImportRequest {
+    pub name: String,
+    pub filesystem: String,
+    #[serde(default)]
+    pub devices: Vec<String>,
+    pub mount_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = Password)]
+    pub ticket: Option<SecretString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_digest: Option<String>,
+}
+
+/// 池级动作请求（挂载 / 卸载 / scrub / 销毁 / 删除记录）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct StorageActionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = Password)]
+    pub ticket: Option<SecretString>,
+    /// 可选：客户端自己算的摘要；给出时必须与 Core 一致。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_digest: Option<String>,
+}
+
+/// 磁盘清空请求。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StorageWipeRequest {
+    /// `signatures` / `full_zero`（`full-zero` 也接受）。
+    pub level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = Password)]
+    pub ticket: Option<SecretString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_digest: Option<String>,
+}
+
+/// 计划里的导入建议（创建模式下若设备上已有文件系统）。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StorageImportSuggestion {
+    #[schema(value_type = Object)]
+    pub plan: Value,
+    pub target: String,
+    pub operation_digest: String,
+    pub fs_uuid: String,
+}
+
+/// 计划响应。`blockers` 非空时计划不可执行（Helper 也会独立拒绝）。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StoragePlanResponse {
+    #[schema(value_type = Object)]
+    pub plan: Value,
+    pub target: String,
+    pub operation_digest: String,
+    pub warnings: Vec<String>,
+    pub blockers: Vec<String>,
+    pub filesystem: String,
+    pub devices: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fs_uuid: Option<String>,
+    /// 同一组设备可以直接"显式导入"时的另一份计划（另行授权）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import: Option<StorageImportSuggestion>,
+}
+
+/// `{ "task_id": "..." }`。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TaskAccepted {
+    pub task_id: String,
+    /// 入队后的任务状态（通常是 `queued`）。
+    pub status: String,
+}
+
+/// 取消任务的结果。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TaskCancelResult {
+    pub task_id: String,
+    pub status: String,
+    /// `true`：排队任务已直接取消；`false`：运行中，只记录了"请求取消"。
+    pub cancelled: bool,
+}
+
+/// Btrfs Data / Metadata profile。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PoolProfilesView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<String>,
+}
+
+/// 容量（字节）。未知时三项都是 0（`capacity_source` = `unknown`）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct PoolCapacityView {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub free_bytes: u64,
+}
+
+/// 存储池视图。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PoolView {
+    pub id: String,
+    pub name: String,
+    pub fs_uuid: String,
+    pub mount_path: String,
+    pub filesystem: String,
+    pub status: String,
+    /// 成员稳定标识（`/dev/disk/by-id/...`）。
+    pub members: Vec<String>,
+    pub profiles: PoolProfilesView,
+    pub capacity: PoolCapacityView,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    // ---- 兼容 CLI 的只读别名（同一份数据，不额外查询）----
+    #[serde(default)]
+    pub devices: Vec<String>,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub used_bytes: u64,
+    #[serde(default)]
+    pub available_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_profile: Option<String>,
+    #[serde(default)]
+    pub mounted: bool,
+    #[serde(default)]
+    pub missing_devices: Vec<String>,
+}
+
+/// 成员设备详情。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PoolMemberDeviceView {
+    pub stable_id: String,
+    /// `/dev/sda`；设备当前不在场时为空。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    /// `present` / `mounted` / `missing` / `unknown`。
+    pub state: String,
+}
+
+/// 存储池详情（视图 + 成员设备）。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PoolDetailView {
+    #[serde(flatten)]
+    pub pool: PoolView,
+    pub member_devices: Vec<PoolMemberDeviceView>,
+}
+
+/// 存储池列表。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PoolList {
+    pub items: Vec<PoolView>,
+}

@@ -452,6 +452,7 @@ fn parse_operation_kind(value: &str) -> Option<OperationKind> {
     use OperationKind as Op;
     Some(match value {
         "storage.pool.create" => Op::StoragePoolCreate,
+        "storage.pool.import" => Op::StoragePoolImport,
         "storage.pool.delete" => Op::StoragePoolDelete,
         "storage.pool.destroy" => Op::StoragePoolDestroy,
         "storage.pool.unmount" => Op::StoragePoolUnmount,
@@ -498,6 +499,7 @@ mod tests {
     fn operation_kinds_round_trip() {
         for value in [
             "storage.pool.create",
+            "storage.pool.import",
             "storage.disk.wipe",
             "storage.btrfs.device_add",
             "app.install",

@@ -19,6 +19,7 @@ path = "src/main.rs"
 [dependencies]
 ovonas-common = { path = "../ovonas-common" }
 ovonas-rpc = { path = "../ovonas-rpc" }
+ovonas-storage = { path = "../ovonas-storage" }
 axum = "0.8"
 # `util` 仅用于测试里的 `ServiceExt::oneshot`；对发布产物的体积没有影响。
 tower = { version = "0.5", features = ["util"] }
@@ -39,6 +40,8 @@ argon2 = "0.5"
 rand = "0.8"
 sha2 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
+# 只读容量采集（statvfs）；不使用 unsafe。
+nix = { version = "0.30", default-features = false, features = ["fs"] }
 # SSE 需要 `Stream`：workspace 里没有声明，按 ADR-0001 的例外规则在这里固定版本。
 futures-util = "0.3"
 

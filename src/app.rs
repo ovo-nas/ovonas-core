@@ -25,7 +25,8 @@ use crate::clock::{Clock, SystemClock};
 use crate::session::SessionStore;
 use crate::session::cookie::{self, SESSION_COOKIE};
 use crate::session::login::LoginThrottle;
-use crate::tasks::TaskManager;
+use crate::storage::StorageRepository;
+use crate::tasks::{StorageTaskRunner, TaskManager};
 
 /// 单次 HTTP 请求体上限。业务接口只收小 JSON，大文件走独立通道（ADR-0009）。
 const MAX_REQUEST_BODY: usize = 1024 * 1024;
@@ -39,6 +40,8 @@ pub struct AppState {
     pub sessions: Arc<SessionStore>,
     pub throttle: Arc<LoginThrottle>,
     pub tasks: TaskManager,
+    /// 存储池管理记录（与底层文件系统 UUID 分离）。
+    pub storage: StorageRepository,
     pub audit: AuditLog,
     /// 会话与登录限速共用的时钟（测试时替换为手动时钟）。
     pub clock: Arc<dyn Clock>,
@@ -64,10 +67,16 @@ impl AppState {
         ));
         let sessions = Arc::new(SessionStore::new(clock.clone(), &config.auth));
         let throttle = Arc::new(LoginThrottle::new(clock.clone(), &config.auth));
+        let audit = AuditLog::with_file(db.clone(), config.logging.audit_log.clone());
+        let storage = StorageRepository::new(db.clone());
+        // 任务执行器注入 AppState：worker 通过 Helper 执行高危操作，并把结果写回任务表。
+        let runner = Arc::new(StorageTaskRunner::new(helper.clone(), storage.clone()));
+        let tasks = TaskManager::new(db.clone(), runner, audit.clone());
 
         Self {
-            tasks: TaskManager::new(db.clone()),
-            audit: AuditLog::with_file(db.clone(), config.logging.audit_log.clone()),
+            tasks,
+            storage,
+            audit,
             sessions,
             throttle,
             helper,
@@ -77,6 +86,11 @@ impl AppState {
             db,
             config,
         }
+    }
+
+    /// 启动任务 worker（生产环境在重启恢复之后调用；测试里按需调用）。
+    pub fn start_workers(&self) {
+        let _worker = self.tasks.spawn_worker();
     }
 
     /// 记录配置文件路径，启用 `PATCH /api/v1/settings` 的写回。

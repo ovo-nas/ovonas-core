@@ -12,6 +12,7 @@ pub mod groups;
 pub mod health;
 pub mod openapi;
 pub mod settings;
+pub mod storage;
 pub mod system;
 pub mod tasks;
 pub mod users;
@@ -55,9 +56,29 @@ pub fn router() -> Router<AppState> {
             "/settings",
             get(settings::get_settings).patch(settings::update_settings),
         )
+        .route("/storage/devices", get(storage::list_devices))
+        .route(
+            "/storage/devices/{stable_id}/wipe",
+            post(storage::wipe_device),
+        )
+        .route("/storage/pools/plan", post(storage::plan_pool))
+        .route(
+            "/storage/pools",
+            get(storage::list_pools).post(storage::create_pool),
+        )
+        .route("/storage/pools/import", post(storage::import_pool))
+        .route(
+            "/storage/pools/{id}",
+            get(storage::get_pool).delete(storage::delete_pool),
+        )
+        .route("/storage/pools/{id}/mount", post(storage::mount_pool))
+        .route("/storage/pools/{id}/unmount", post(storage::unmount_pool))
+        .route("/storage/pools/{id}/scrub", post(storage::scrub_pool))
+        .route("/storage/pools/{id}/destroy", post(storage::destroy_pool))
         .route("/tasks", get(tasks::list_tasks))
         .route("/tasks/{id}", get(tasks::get_task))
         .route("/tasks/{id}/events", get(tasks::task_events))
+        .route("/tasks/{id}/cancel", post(tasks::cancel_task))
         .route("/audit", get(audit::list_events))
         .route("/audit/events", get(audit::list_events))
         .fallback(unknown_route)
@@ -75,6 +96,8 @@ pub(crate) fn rpc_result_kind(result: &ovonas_common::rpc::RpcResult) -> &'stati
         RpcResult::NetworkInfo(_) => "network_info",
         RpcResult::ServiceStatus(_) => "service_status",
         RpcResult::Dependencies(_) => "dependencies",
+        RpcResult::StorageDevices(_) => "storage_devices",
+        RpcResult::StorageOperation(_) => "storage_operation",
         RpcResult::Denied(_) => "denied",
     }
 }

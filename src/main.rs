@@ -113,6 +113,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await;
     }
 
+    // 任务 worker：把 queued 任务交给执行器（Helper），结果写回任务表。
+    state.start_workers();
+
     ovonas_core::app::warn_if_missing_dist(&config.web.dist_dir);
 
     // 6. 监听并存服务。

@@ -5,7 +5,7 @@
 use axum::Json;
 use utoipa::OpenApi;
 
-use crate::api::{audit, auth, dto, groups, health, settings, system, tasks, users};
+use crate::api::{audit, auth, dto, groups, health, settings, storage, system, tasks, users};
 
 /// 聚合所有 handler 的 OpenAPI 文档。
 #[derive(Debug, OpenApi)]
@@ -42,6 +42,19 @@ use crate::api::{audit, auth, dto, groups, health, settings, system, tasks, user
         tasks::list_tasks,
         tasks::get_task,
         tasks::task_events,
+        tasks::cancel_task,
+        storage::list_devices,
+        storage::plan_pool,
+        storage::create_pool,
+        storage::import_pool,
+        storage::list_pools,
+        storage::get_pool,
+        storage::mount_pool,
+        storage::unmount_pool,
+        storage::scrub_pool,
+        storage::destroy_pool,
+        storage::delete_pool,
+        storage::wipe_device,
         audit::list_events,
     ),
     components(schemas(
@@ -90,6 +103,24 @@ use crate::api::{audit, auth, dto, groups, health, settings, system, tasks, user
         dto::SettingsAuthView,
         dto::UpdateSettingsRequest,
         dto::UpdateSettingsStorage,
+        dto::StorageDeviceList,
+        dto::StorageDeviceView,
+        dto::StorageSmartView,
+        dto::StoragePlanRequest,
+        dto::StoragePlanResponse,
+        dto::StorageImportSuggestion,
+        dto::StorageCreateRequest,
+        dto::StorageImportRequest,
+        dto::StorageActionRequest,
+        dto::StorageWipeRequest,
+        dto::TaskAccepted,
+        dto::TaskCancelResult,
+        dto::PoolView,
+        dto::PoolList,
+        dto::PoolDetailView,
+        dto::PoolMemberDeviceView,
+        dto::PoolProfilesView,
+        dto::PoolCapacityView,
     )),
     tags(
         (name = "auth", description = "认证、会话与二次认证"),
@@ -98,6 +129,7 @@ use crate::api::{audit, auth, dto, groups, health, settings, system, tasks, user
         (name = "audit", description = "审计事件"),
         (name = "users", description = "用户与组"),
         (name = "settings", description = "公开设置与白名单写回"),
+        (name = "storage", description = "块设备、存储池计划、存储池与磁盘清空"),
     )
 )]
 pub struct ApiDoc;

@@ -191,7 +191,9 @@ pub fn status_for_code(code: &str) -> StatusCode {
         | codes::TASK_NOT_FOUND
         | codes::USER_NOT_FOUND
         | codes::GROUP_NOT_FOUND
-        | codes::GROUP_MEMBER_NOT_FOUND => StatusCode::NOT_FOUND,
+        | codes::GROUP_MEMBER_NOT_FOUND
+        | codes::STORAGE_POOL_NOT_FOUND
+        | codes::STORAGE_DEVICE_UNKNOWN => StatusCode::NOT_FOUND,
         codes::CONFLICT
         | codes::USERNAME_TAKEN
         | codes::USER_LAST_ADMIN
@@ -203,6 +205,11 @@ pub fn status_for_code(code: &str) -> StatusCode {
         | codes::RPC_TICKET_EXPIRED
         | codes::RPC_TARGET_MISMATCH
         | codes::RPC_PEER_REJECTED => StatusCode::FORBIDDEN,
+        codes::STORAGE_UNSUPPORTED
+        | codes::STORAGE_PLAN_BLOCKED
+        | codes::STORAGE_COMMAND_REJECTED
+        | codes::STORAGE_COMMAND_FAILED => StatusCode::BAD_REQUEST,
+        codes::STORAGE_DEVICE_PROTECTED => StatusCode::FORBIDDEN,
         codes::UNAVAILABLE => StatusCode::SERVICE_UNAVAILABLE,
         codes::TIMEOUT => StatusCode::GATEWAY_TIMEOUT,
         codes::RPC_PROTOCOL | codes::RPC_UNKNOWN_METHOD | codes::RPC_FRAME_TOO_LARGE => {
@@ -240,6 +247,18 @@ mod tests {
         assert_eq!(
             status_for_code(codes::TASK_NOT_FOUND),
             StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status_for_code(codes::STORAGE_POOL_NOT_FOUND),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status_for_code(codes::STORAGE_UNSUPPORTED),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status_for_code(codes::STORAGE_DEVICE_PROTECTED),
+            StatusCode::FORBIDDEN
         );
         assert_eq!(
             status_for_code("whatever.unknown"),
