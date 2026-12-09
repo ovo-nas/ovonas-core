@@ -466,7 +466,11 @@ fn parse_operation_kind(value: &str) -> Option<OperationKind> {
         "app.uninstall" => Op::AppUninstall,
         "config.restore" => Op::ConfigRestore,
         "file.purge" => Op::FilePurge,
+        "user.create" => Op::UserCreate,
         "user.delete" => Op::UserDelete,
+        "group.create" => Op::GroupCreate,
+        "group.delete" => Op::GroupDelete,
+        "runtime.install" => Op::RuntimeInstall,
         _ => return None,
     })
 }
