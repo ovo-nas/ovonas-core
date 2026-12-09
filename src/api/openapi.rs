@@ -5,7 +5,7 @@
 use axum::Json;
 use utoipa::OpenApi;
 
-use crate::api::{audit, auth, dto, health, system, tasks};
+use crate::api::{audit, auth, dto, groups, health, settings, system, tasks, users};
 
 /// 聚合所有 handler 的 OpenAPI 文档。
 #[derive(Debug, OpenApi)]
@@ -24,6 +24,21 @@ use crate::api::{audit, auth, dto, health, system, tasks};
         auth::reauth,
         health::health,
         system::system_info,
+        system::metrics,
+        system::network,
+        system::services,
+        system::dependencies,
+        users::list_users,
+        users::create_user,
+        users::get_user,
+        users::update_user,
+        users::delete_user,
+        groups::list_groups,
+        groups::create_group,
+        groups::add_member,
+        groups::remove_member,
+        settings::get_settings,
+        settings::update_settings,
         tasks::list_tasks,
         tasks::get_task,
         tasks::task_events,
@@ -46,12 +61,43 @@ use crate::api::{audit, auth, dto, health, system, tasks};
         dto::AuditEventView,
         dto::AuditEventList,
         dto::ActorView,
+        dto::ManagedUserView,
+        dto::DeletionHint,
+        dto::UserList,
+        dto::CreateUserRequest,
+        dto::UpdateUserRequest,
+        dto::DeleteUserRequest,
+        dto::GroupView,
+        dto::GroupList,
+        dto::GroupMemberView,
+        dto::CreateGroupRequest,
+        dto::SystemMetricsView,
+        dto::CpuMetricsView,
+        dto::MemoryMetricsView,
+        dto::SwapMetricsView,
+        dto::NetworkCountersView,
+        dto::DiskStatsView,
+        dto::NetworkInfoView,
+        dto::NetworkInterfaceView,
+        dto::InterfaceAddressView,
+        dto::ServiceStatusListView,
+        dto::ServiceStatusView,
+        dto::DependencyReportView,
+        dto::DependencyItemView,
+        dto::DistroInfoView,
+        dto::SettingsView,
+        dto::SettingsStorageView,
+        dto::SettingsAuthView,
+        dto::UpdateSettingsRequest,
+        dto::UpdateSettingsStorage,
     )),
     tags(
         (name = "auth", description = "认证、会话与二次认证"),
         (name = "system", description = "健康检查与系统信息"),
         (name = "tasks", description = "任务查询与进度推送"),
         (name = "audit", description = "审计事件"),
+        (name = "users", description = "用户与组"),
+        (name = "settings", description = "公开设置与白名单写回"),
     )
 )]
 pub struct ApiDoc;

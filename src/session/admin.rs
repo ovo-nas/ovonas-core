@@ -1,8 +1,9 @@
 //! 管理员账号读写。
 //!
-//! `admin_users` 是唯一的身份来源：Core 用 Argon2id 校验密码，Helper 只在校验
-//! 通过后签发票据。初始管理员的创建属于安装流程（安装脚本 / `ovocli`），
-//! 运行期 Core 不会凭空生成账号；`bootstrap_from_env` 只是 P0 的调试入口。
+//! `users` 是唯一的身份来源（P1 起由 `0002_users.sql` 接管，P0 的 `admin_users`
+//! 在迁移时已复制过来）：Core 用 Argon2id 校验密码，Helper 只在校验通过后签发票据。
+//! 初始管理员的创建属于安装流程（安装脚本 / `ovocli`），运行期 Core 不会凭空生成账号；
+//! `bootstrap_from_env` 只是调试入口。
 
 use ovonas_common::auth::Role;
 use ovonas_common::config::Argon2Config;
@@ -21,6 +22,8 @@ pub struct AdminUser {
     pub role: Role,
     /// 同一人的宿主机 sudo 用户 uid（二次认证时用于审计）。
     pub host_uid: Option<u32>,
+    /// 被停用的账号不能登录（密码校验通过后才提示，避免枚举用户名）。
+    pub disabled: bool,
 }
 
 /// 按用户名查找；不存在返回 `Ok(None)`。
@@ -29,7 +32,7 @@ pub async fn find_by_username(
     username: &str,
 ) -> Result<Option<AdminUser>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT id, username, password_hash, role, host_uid FROM admin_users WHERE username = ?1",
+        "SELECT id, username, password_hash, role, host_uid, disabled FROM users WHERE username = ?1",
     )
     .bind(username)
     .fetch_optional(pool)
@@ -49,6 +52,7 @@ pub async fn find_by_username(
         host_uid: row
             .try_get::<Option<i64>, _>("host_uid")?
             .and_then(|value| u32::try_from(value).ok()),
+        disabled: row.try_get::<i64, _>("disabled")? != 0,
     }))
 }
 
@@ -71,12 +75,13 @@ pub async fn upsert_user(
     let now = chrono::Utc::now().to_rfc3339();
 
     sqlx::query(
-        "INSERT INTO admin_users (username, password_hash, role, host_uid, created_at, updated_at) \
+        "INSERT INTO users (username, password_hash, role, host_uid, created_at, updated_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
          ON CONFLICT (username) DO UPDATE SET \
             password_hash = excluded.password_hash, \
             role = excluded.role, \
-            host_uid = excluded.host_uid, \
+            host_uid = COALESCE(excluded.host_uid, users.host_uid), \
+            disabled = 0, \
             updated_at = excluded.updated_at",
     )
     .bind(username)
@@ -88,7 +93,7 @@ pub async fn upsert_user(
     .await
     .map_err(ApiError::from)?;
 
-    let row = sqlx::query("SELECT id FROM admin_users WHERE username = ?1")
+    let row = sqlx::query("SELECT id FROM users WHERE username = ?1")
         .bind(username)
         .fetch_one(pool)
         .await
@@ -98,13 +103,13 @@ pub async fn upsert_user(
 
 /// 账号数量。
 pub async fn count(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
-    let row = sqlx::query("SELECT COUNT(*) AS n FROM admin_users")
+    let row = sqlx::query("SELECT COUNT(*) AS n FROM users")
         .fetch_one(pool)
         .await?;
     row.try_get("n")
 }
 
-/// P0 调试入口：`admin_users` 为空且设置了环境变量时，创建一个管理员。
+/// 调试入口：`users` 为空且设置了环境变量时，创建一个管理员。
 ///
 /// * `OVONAS_BOOTSTRAP_ADMIN_USER`（默认 `admin`）
 /// * `OVONAS_BOOTSTRAP_ADMIN_PASSWORD`（必须显式设置）

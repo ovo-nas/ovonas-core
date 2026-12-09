@@ -14,7 +14,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use ovonas_common::audit::{Actor, AuditEvent, AuditOutcome, AuditSource};
-use ovonas_common::auth::{Permission, Role, allows};
+use ovonas_common::auth::{Permission, Role, Scope, allows};
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{OperationKind, Request, RpcRequest, RpcResult, VerifyPasswordParams};
 
@@ -38,6 +38,12 @@ pub struct AuthUser {
 }
 
 impl AuthUser {
+    /// 取权限判定结果（`Allow` / `Scoped` / `Deny`），供需要区分作用域的 handler 使用。
+    #[must_use]
+    pub fn scope(&self, permission: Permission) -> Scope {
+        allows(self.session.user.role, permission)
+    }
+
     /// 权限检查。构造函数用 [`allows`] 的矩阵，不在 handler 里散落角色判断。
     pub fn require(&self, permission: Permission) -> Result<(), ApiError> {
         if allows(self.session.user.role, permission).is_allowed() {
@@ -169,6 +175,15 @@ pub async fn login(
     if !verified {
         record_login_failure(&state, &username, "密码错误").await;
         return Err(invalid_credentials(&state, &username));
+    }
+
+    if user.disabled {
+        // 密码已校验通过才提示"已停用"，不额外泄露账号是否存在。
+        record_login_failure(&state, &username, "账号已停用").await;
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            Problem::new(codes::USER_DISABLED, "账号已被停用"),
+        ));
     }
 
     state.throttle.record_success(&username);
@@ -451,6 +466,7 @@ fn parse_operation_kind(value: &str) -> Option<OperationKind> {
         "app.uninstall" => Op::AppUninstall,
         "config.restore" => Op::ConfigRestore,
         "file.purge" => Op::FilePurge,
+        "user.delete" => Op::UserDelete,
         _ => return None,
     })
 }

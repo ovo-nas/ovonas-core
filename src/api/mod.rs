@@ -8,10 +8,13 @@
 pub mod audit;
 pub mod auth;
 pub mod dto;
+pub mod groups;
 pub mod health;
 pub mod openapi;
+pub mod settings;
 pub mod system;
 pub mod tasks;
+pub mod users;
 
 use axum::Router;
 use axum::routing::{get, post};
@@ -29,9 +32,33 @@ pub fn router() -> Router<AppState> {
         .route("/auth/session", get(auth::session))
         .route("/auth/reauth", post(auth::reauth))
         .route("/system/info", get(system::system_info))
+        .route("/system/metrics", get(system::metrics))
+        .route("/network", get(system::network))
+        .route("/services", get(system::services))
+        .route("/dependencies", get(system::dependencies))
+        .route("/users", get(users::list_users).post(users::create_user))
+        .route(
+            "/users/{id}",
+            get(users::get_user)
+                .patch(users::update_user)
+                .delete(users::delete_user),
+        )
+        .route(
+            "/groups",
+            get(groups::list_groups).post(groups::create_group),
+        )
+        .route(
+            "/groups/{id}/members/{user_id}",
+            post(groups::add_member).delete(groups::remove_member),
+        )
+        .route(
+            "/settings",
+            get(settings::get_settings).patch(settings::update_settings),
+        )
         .route("/tasks", get(tasks::list_tasks))
         .route("/tasks/{id}", get(tasks::get_task))
         .route("/tasks/{id}/events", get(tasks::task_events))
+        .route("/audit", get(audit::list_events))
         .route("/audit/events", get(audit::list_events))
         .fallback(unknown_route)
 }
@@ -44,6 +71,10 @@ pub(crate) fn rpc_result_kind(result: &ovonas_common::rpc::RpcResult) -> &'stati
         RpcResult::SystemInfo(_) => "system_info",
         RpcResult::Reauth(_) => "reauth",
         RpcResult::TicketAccepted(_) => "ticket_accepted",
+        RpcResult::SystemMetrics(_) => "system_metrics",
+        RpcResult::NetworkInfo(_) => "network_info",
+        RpcResult::ServiceStatus(_) => "service_status",
+        RpcResult::Dependencies(_) => "dependencies",
         RpcResult::Denied(_) => "denied",
     }
 }

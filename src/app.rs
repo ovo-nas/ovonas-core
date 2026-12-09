@@ -1,6 +1,6 @@
 //! `AppState`、路由装配、审计中间件与静态资源托管。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,6 +43,8 @@ pub struct AppState {
     /// 会话与登录限速共用的时钟（测试时替换为手动时钟）。
     pub clock: Arc<dyn Clock>,
     pub started_at: DateTime<Utc>,
+    /// 启动时加载的 `config.toml` 路径；`None` 表示只读配置（PATCH 返回 501）。
+    pub config_path: Option<Arc<PathBuf>>,
 }
 
 impl AppState {
@@ -71,9 +73,17 @@ impl AppState {
             helper,
             clock,
             started_at: Utc::now(),
+            config_path: None,
             db,
             config,
         }
+    }
+
+    /// 记录配置文件路径，启用 `PATCH /api/v1/settings` 的写回。
+    #[must_use]
+    pub fn with_config_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config_path = Some(Arc::new(path.into()));
+        self
     }
 }
 

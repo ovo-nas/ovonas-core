@@ -20,6 +20,8 @@ pub mod clock;
 pub mod db;
 pub mod error;
 pub mod session;
+pub mod settings;
 pub mod tasks;
+pub mod users;
 
 pub use app::{AppState, router};

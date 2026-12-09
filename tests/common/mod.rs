@@ -25,6 +25,8 @@ use tower::ServiceExt;
 pub const ADMIN_PASSWORD: &str = "admin-password";
 /// 测试用只读账号密码。
 pub const VIEWER_PASSWORD: &str = "viewer-password";
+/// 测试用 Operator 账号密码。
+pub const OPERATOR_PASSWORD: &str = "operator-password";
 
 /// 解析后的响应。
 #[derive(Debug)]
@@ -99,8 +101,17 @@ impl TestApp {
         let pool = db::connect(&config.database).await.expect("连接数据库");
         db::migrate(&pool).await.expect("执行迁移");
 
+        // 设置写回需要真实配置文件；测试用完整序列化后的 config.toml。
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            toml::to_string(&config).expect("序列化测试配置"),
+        )
+        .expect("写测试配置");
+
         let clock = Arc::new(ManualClock::new(chrono::Utc::now()));
-        let state = AppState::with_clock(Arc::new(config), pool, clock.clone());
+        let state = AppState::with_clock(Arc::new(config), pool, clock.clone())
+            .with_config_path(config_path);
         let router = router(state.clone());
         let app = Self {
             state,
@@ -134,16 +145,30 @@ impl TestApp {
         )
         .await
         .expect("创建只读账号");
+        session::admin::upsert_user(
+            &self.state.db,
+            "operator",
+            &SecretString::new(OPERATOR_PASSWORD),
+            Role::Operator,
+            None,
+            argon2,
+        )
+        .await
+        .expect("创建 Operator 账号");
     }
 
     /// 模拟进程重启：关闭连接池，再用同一个数据库文件重建 `AppState`。
     pub async fn restart(&mut self) {
         let config = self.state.config.clone();
+        let config_path = self.state.config_path.clone();
         self.state.db.close().await;
 
         let pool = db::connect(&config.database).await.expect("重新连接数据库");
         db::migrate(&pool).await.expect("迁移幂等");
-        let state = AppState::with_clock(config, pool, self.clock.clone());
+        let mut state = AppState::with_clock(config, pool, self.clock.clone());
+        if let Some(path) = config_path {
+            state = state.with_config_path((*path).clone());
+        }
         self.router = router(state.clone());
         self.state = state;
     }
@@ -205,9 +230,10 @@ impl TestApp {
         self.get_with(path, None, &[]).await
     }
 
-    /// POST JSON，可选会话 Cookie 与 CSRF token。
-    pub async fn post_json(
+    /// 发送带 JSON 请求体的任意方法。
+    pub async fn request_json(
         &self,
+        method: &str,
         path: &str,
         body: Value,
         cookie: Option<&str>,
@@ -215,7 +241,7 @@ impl TestApp {
     ) -> TestResponse {
         let payload = serde_json::to_vec(&body).expect("序列化请求体");
         let mut builder = Request::builder()
-            .method("POST")
+            .method(method)
             .uri(path)
             .header(header::CONTENT_TYPE, "application/json");
         if let Some(cookie) = cookie {
@@ -224,8 +250,46 @@ impl TestApp {
         if let Some(csrf) = csrf {
             builder = builder.header("x-csrf-token", csrf);
         }
-        let request = builder.body(Body::from(payload)).expect("构造 POST 请求");
+        let request = builder.body(Body::from(payload)).expect("构造 JSON 请求");
         self.send(request).await
+    }
+
+    /// POST JSON，可选会话 Cookie 与 CSRF token。
+    pub async fn post_json(
+        &self,
+        path: &str,
+        body: Value,
+        cookie: Option<&str>,
+        csrf: Option<&str>,
+    ) -> TestResponse {
+        self.request_json("POST", path, body, cookie, csrf).await
+    }
+
+    /// PATCH JSON。
+    pub async fn patch_json(
+        &self,
+        path: &str,
+        body: Value,
+        cookie: Option<&str>,
+        csrf: Option<&str>,
+    ) -> TestResponse {
+        self.request_json("PATCH", path, body, cookie, csrf).await
+    }
+
+    /// DELETE JSON。
+    pub async fn delete_json(
+        &self,
+        path: &str,
+        body: Value,
+        cookie: Option<&str>,
+        csrf: Option<&str>,
+    ) -> TestResponse {
+        self.request_json("DELETE", path, body, cookie, csrf).await
+    }
+
+    /// 以指定角色登录。
+    pub async fn login_operator(&self) -> (String, String) {
+        self.login("operator", OPERATOR_PASSWORD).await
     }
 
     /// 登录，返回 `(Cookie 头值, CSRF token)`。

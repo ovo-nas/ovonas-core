@@ -148,6 +148,15 @@ impl SessionStore {
         self.sessions.write().await.remove(&token_key(token));
     }
 
+    /// 用户被删除或停用后立刻吊销其全部会话（P1）。
+    /// 返回被吊销的会话数。
+    pub async fn revoke_user(&self, user_id: i64) -> usize {
+        let mut guard = self.sessions.write().await;
+        let before = guard.len();
+        guard.retain(|_, session| session.user.id != user_id);
+        before - guard.len()
+    }
+
     /// 当前活跃会话数（运维 / 测试用）。
     pub async fn active_count(&self) -> usize {
         self.sessions.read().await.len()

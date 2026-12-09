@@ -293,3 +293,512 @@ impl From<&AuditEvent> for AuditEventView {
 pub struct AuditEventList {
     pub items: Vec<AuditEventView>,
 }
+
+// ---------------------------------------------------------------------------
+// P1：用户与组
+// ---------------------------------------------------------------------------
+
+/// 管理视图里的用户。**不包含** `password_hash`。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ManagedUserView {
+    pub id: i64,
+    pub username: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// `administrator` / `operator` / `user` / `readonly`。
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_uid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_gid: Option<u32>,
+    pub disabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    /// 删除该用户所需的票据参数；只在单用户详情里返回。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deletion_hint: Option<DeletionHint>,
+}
+
+/// 删除用户的票据参数。前端把 `op`/`target`/`operation_digest` 原样提交给
+/// `POST /api/v1/auth/reauth`，再把返回的 token 放进 `DELETE /users/{id}` 的 `ticket`。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DeletionHint {
+    pub op: String,
+    pub target: String,
+    pub operation_digest: String,
+}
+
+impl ManagedUserView {
+    /// `with_hint` 只在单用户详情里为 true。
+    #[must_use]
+    pub fn from_record(value: &crate::users::UserRecord, with_hint: bool) -> Self {
+        Self {
+            id: value.id,
+            username: value.username.clone(),
+            display_name: value.display_name.clone(),
+            role: value.role.as_str().to_owned(),
+            host_uid: value.host_uid,
+            host_gid: value.host_gid,
+            disabled: value.disabled,
+            created_at: value.created_at,
+            updated_at: value.updated_at,
+            deletion_hint: with_hint.then(|| DeletionHint {
+                op: ovonas_common::rpc::OperationKind::UserDelete
+                    .as_str()
+                    .to_owned(),
+                target: ovonas_common::rpc::user_delete_target(value.id),
+                operation_digest: ovonas_common::rpc::user_delete_digest(value.id, &value.username),
+            }),
+        }
+    }
+}
+
+/// 用户列表。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UserList {
+    pub items: Vec<ManagedUserView>,
+}
+
+/// 创建用户请求。
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateUserRequest {
+    pub username: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// 缺省为 `user`。
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub host_uid: Option<u32>,
+    #[serde(default)]
+    pub host_gid: Option<u32>,
+    #[schema(value_type = String, format = Password)]
+    pub password: SecretString,
+    #[serde(default)]
+    pub disabled: Option<bool>,
+}
+
+/// 更新用户请求；字段缺省表示不修改。
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct UpdateUserRequest {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub host_uid: Option<u32>,
+    #[serde(default)]
+    pub host_gid: Option<u32>,
+    #[serde(default)]
+    pub disabled: Option<bool>,
+    /// 新密码；设置后立即生效，旧会话不会被自动吊销。
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = Password)]
+    pub password: Option<SecretString>,
+}
+
+/// 删除用户请求：必须携带 `POST /auth/reauth` 签发的一次性票据。
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DeleteUserRequest {
+    pub ticket: String,
+    /// 二次确认：必须与目标用户名完全一致。
+    pub confirm_username: String,
+}
+
+/// 组成员（精简视图）。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GroupMemberView {
+    pub id: i64,
+    pub username: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+/// 组。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GroupView {
+    pub id: i64,
+    pub name: String,
+    pub gid: u32,
+    pub created_at: DateTime<Utc>,
+    pub members: Vec<GroupMemberView>,
+}
+
+impl From<&crate::users::GroupWithMembers> for GroupView {
+    fn from(value: &crate::users::GroupWithMembers) -> Self {
+        Self {
+            id: value.group.id,
+            name: value.group.name.clone(),
+            gid: value.group.gid,
+            created_at: value.group.created_at,
+            members: value
+                .members
+                .iter()
+                .map(|user| GroupMemberView {
+                    id: user.id,
+                    username: user.username.clone(),
+                    display_name: user.display_name.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// 组列表。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GroupList {
+    pub items: Vec<GroupView>,
+}
+
+/// 创建组请求。
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateGroupRequest {
+    pub name: String,
+    #[serde(default)]
+    pub gid: Option<u32>,
+}
+
+// ---------------------------------------------------------------------------
+// P1：监控 / 网络 / 服务 / 依赖
+// ---------------------------------------------------------------------------
+
+/// CPU 指标。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CpuMetricsView {
+    pub cores: u32,
+    pub usage_percent: f64,
+    pub user_percent: f64,
+    pub system_percent: f64,
+    pub iowait_percent: f64,
+}
+
+/// 内存指标。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MemoryMetricsView {
+    pub total_kib: u64,
+    pub available_kib: u64,
+    pub used_kib: u64,
+    pub used_percent: f64,
+}
+
+/// Swap 指标。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SwapMetricsView {
+    pub total_kib: u64,
+    pub free_kib: u64,
+    pub used_kib: u64,
+}
+
+/// 网络接口计数。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NetworkCountersView {
+    pub interface: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub rx_errors: u64,
+    pub tx_errors: u64,
+}
+
+/// 块设备计数。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DiskStatsView {
+    pub device: String,
+    pub reads_completed: u64,
+    pub writes_completed: u64,
+    pub read_sectors: u64,
+    pub write_sectors: u64,
+    pub io_in_progress: u64,
+}
+
+/// 系统指标快照。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SystemMetricsView {
+    pub sampled_at: DateTime<Utc>,
+    pub uptime_secs: u64,
+    pub load_average: [f64; 3],
+    pub cpu: CpuMetricsView,
+    pub memory: MemoryMetricsView,
+    pub swap: SwapMetricsView,
+    pub network: Vec<NetworkCountersView>,
+    pub disks: Vec<DiskStatsView>,
+}
+
+impl From<ovonas_common::rpc::SystemMetrics> for SystemMetricsView {
+    fn from(value: ovonas_common::rpc::SystemMetrics) -> Self {
+        Self {
+            sampled_at: value.sampled_at,
+            uptime_secs: value.uptime_secs,
+            load_average: value.load_average,
+            cpu: CpuMetricsView {
+                cores: value.cpu.cores,
+                usage_percent: value.cpu.usage_percent,
+                user_percent: value.cpu.user_percent,
+                system_percent: value.cpu.system_percent,
+                iowait_percent: value.cpu.iowait_percent,
+            },
+            memory: MemoryMetricsView {
+                total_kib: value.memory.total_kib,
+                available_kib: value.memory.available_kib,
+                used_kib: value.memory.used_kib,
+                used_percent: value.memory.used_percent,
+            },
+            swap: SwapMetricsView {
+                total_kib: value.swap.total_kib,
+                free_kib: value.swap.free_kib,
+                used_kib: value.swap.used_kib,
+            },
+            network: value
+                .network
+                .into_iter()
+                .map(|item| NetworkCountersView {
+                    interface: item.interface,
+                    rx_bytes: item.rx_bytes,
+                    tx_bytes: item.tx_bytes,
+                    rx_packets: item.rx_packets,
+                    tx_packets: item.tx_packets,
+                    rx_errors: item.rx_errors,
+                    tx_errors: item.tx_errors,
+                })
+                .collect(),
+            disks: value
+                .disks
+                .into_iter()
+                .map(|item| DiskStatsView {
+                    device: item.device,
+                    reads_completed: item.reads_completed,
+                    writes_completed: item.writes_completed,
+                    read_sectors: item.read_sectors,
+                    write_sectors: item.write_sectors,
+                    io_in_progress: item.io_in_progress,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// 接口地址。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct InterfaceAddressView {
+    pub address: String,
+    pub prefix_len: u8,
+    /// `ipv4` / `ipv6`。
+    pub family: String,
+}
+
+/// 网络接口。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NetworkInterfaceView {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    pub up: bool,
+    pub loopback: bool,
+    pub addresses: Vec<InterfaceAddressView>,
+}
+
+/// 网络信息。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NetworkInfoView {
+    pub hostname: String,
+    pub interfaces: Vec<NetworkInterfaceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_gateway: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway_interface: Option<String>,
+    pub dns_servers: Vec<String>,
+    pub search_domains: Vec<String>,
+}
+
+impl From<ovonas_common::rpc::NetworkInfo> for NetworkInfoView {
+    fn from(value: ovonas_common::rpc::NetworkInfo) -> Self {
+        Self {
+            hostname: value.hostname,
+            interfaces: value
+                .interfaces
+                .into_iter()
+                .map(|item| NetworkInterfaceView {
+                    name: item.name,
+                    mac: item.mac,
+                    up: item.up,
+                    loopback: item.loopback,
+                    addresses: item
+                        .addresses
+                        .into_iter()
+                        .map(|address| InterfaceAddressView {
+                            address: address.address,
+                            prefix_len: address.prefix_len,
+                            family: address.family,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            default_gateway: value.default_gateway,
+            gateway_interface: value.gateway_interface,
+            dns_servers: value.dns_servers,
+            search_domains: value.search_domains,
+        }
+    }
+}
+
+/// systemd 单元状态。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ServiceStatusView {
+    pub unit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub load_state: String,
+    pub active_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit_file_state: Option<String>,
+    pub present: bool,
+}
+
+/// 服务状态列表。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ServiceStatusListView {
+    pub services: Vec<ServiceStatusView>,
+}
+
+impl From<ovonas_common::rpc::ServiceStatusList> for ServiceStatusListView {
+    fn from(value: ovonas_common::rpc::ServiceStatusList) -> Self {
+        Self {
+            services: value
+                .services
+                .into_iter()
+                .map(|item| ServiceStatusView {
+                    unit: item.unit,
+                    description: item.description,
+                    load_state: item.load_state,
+                    active_state: item.active_state,
+                    sub_state: item.sub_state,
+                    unit_file_state: item.unit_file_state,
+                    present: item.present,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// 依赖项。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DependencyItemView {
+    pub capability: String,
+    pub program: String,
+    /// `required` / `optional` / `recommended` / `conflict`。
+    pub class: String,
+    pub present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// 发行版信息。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DistroInfoView {
+    pub id: String,
+    pub id_like: Vec<String>,
+    pub pretty_name: String,
+}
+
+/// 依赖检查报告。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DependencyReportView {
+    pub distro: DistroInfoView,
+    pub items: Vec<DependencyItemView>,
+    pub missing_required: Vec<String>,
+    pub missing_optional: Vec<String>,
+    pub install_packages: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_command: Option<String>,
+    pub checked_at: DateTime<Utc>,
+}
+
+impl From<ovonas_common::rpc::DependencyReport> for DependencyReportView {
+    fn from(value: ovonas_common::rpc::DependencyReport) -> Self {
+        Self {
+            distro: DistroInfoView {
+                id: value.distro.id,
+                id_like: value.distro.id_like,
+                pretty_name: value.distro.pretty_name,
+            },
+            items: value
+                .items
+                .into_iter()
+                .map(|item| DependencyItemView {
+                    capability: item.capability,
+                    program: item.program,
+                    class: item.class.as_str().to_owned(),
+                    present: item.present,
+                    version: item.version,
+                    path: item.path,
+                    note: item.note,
+                })
+                .collect(),
+            missing_required: value.missing_required,
+            missing_optional: value.missing_optional,
+            install_packages: value.install_packages,
+            install_command: value.install_command,
+            checked_at: value.checked_at,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P1：设置
+// ---------------------------------------------------------------------------
+
+/// 设置里的存储段。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SettingsStorageView {
+    pub pool_root: String,
+    pub strict_pool_root: bool,
+}
+
+/// 设置里的认证段（**不含**任何密钥，PAM service 名不是秘密）。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SettingsAuthView {
+    pub session_absolute_hours: i64,
+    pub session_idle_minutes: i64,
+    pub login_max_failures: u32,
+    pub lockout_minutes: i64,
+    pub pam_service: String,
+}
+
+/// 公开的安全配置子集。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SettingsView {
+    pub bind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_bind: Option<String>,
+    pub hostname: String,
+    pub storage: SettingsStorageView,
+    pub auth: SettingsAuthView,
+    pub version: String,
+    /// PATCH 写入 config.toml 后需要重启 Core 才能完全生效。
+    pub restart_required: bool,
+}
+
+/// 更新设置请求：只允许白名单键。
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct UpdateSettingsRequest {
+    #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub session_idle_minutes: Option<i64>,
+    #[serde(default)]
+    pub storage: Option<UpdateSettingsStorage>,
+}
+
+/// 可写的存储设置。
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct UpdateSettingsStorage {
+    #[serde(default)]
+    pub strict_pool_root: Option<bool>,
+}

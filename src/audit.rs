@@ -130,16 +130,66 @@ impl AuditLog {
 
     /// 最近的审计事件，按时间倒序。
     pub async fn recent(&self, limit: i64) -> Result<Vec<AuditEvent>, sqlx::Error> {
-        let rows = sqlx::query(
-            "SELECT id, at, source, actor_kind, actor_name, actor_uid, action, target, outcome, request_id, detail \
-             FROM audit_events ORDER BY at DESC LIMIT ?1",
-        )
-        .bind(limit.clamp(1, 500))
-        .fetch_all(&self.pool)
-        .await?;
+        self.query(&AuditFilter {
+            limit: Some(limit),
+            ..AuditFilter::default()
+        })
+        .await
+    }
 
+    /// 带过滤的查询（P1：`GET /api/v1/audit`）。
+    ///
+    /// 只做等值过滤，不解析用户输入里的 SQL；`limit` 强制夹到 1..=500。
+    pub async fn query(&self, filter: &AuditFilter) -> Result<Vec<AuditEvent>, sqlx::Error> {
+        let mut conditions: Vec<String> = Vec::new();
+        if filter.action.is_some() {
+            conditions.push("action = ?".to_owned());
+        }
+        if filter.outcome.is_some() {
+            conditions.push("outcome = ?".to_owned());
+        }
+        if filter.source.is_some() {
+            conditions.push("source = ?".to_owned());
+        }
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
+
+        let sql = format!(
+            "SELECT id, at, source, actor_kind, actor_name, actor_uid, action, target, outcome, request_id, detail \
+             FROM audit_events {where_clause} ORDER BY at DESC LIMIT ? OFFSET ?"
+        );
+        let mut query = sqlx::query(&sql);
+        if let Some(action) = &filter.action {
+            query = query.bind(action);
+        }
+        if let Some(outcome) = filter.outcome {
+            query = query.bind(outcome.as_str());
+        }
+        if let Some(source) = filter.source {
+            query = query.bind(source.as_str());
+        }
+        query = query
+            .bind(filter.limit.unwrap_or(100).clamp(1, 500))
+            .bind(filter.offset.unwrap_or(0).max(0));
+
+        let rows = query.fetch_all(&self.pool).await?;
         rows.iter().map(decode_event).collect()
     }
+}
+
+/// 审计查询条件。
+#[derive(Debug, Clone, Default)]
+pub struct AuditFilter {
+    /// 1..=500，默认 100。
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+    /// 精确匹配动作名，例如 `auth.login`。
+    pub action: Option<String>,
+    pub outcome: Option<AuditOutcome>,
+    pub source: Option<AuditSource>,
 }
 
 fn decode_event(row: &sqlx::sqlite::SqliteRow) -> Result<AuditEvent, sqlx::Error> {

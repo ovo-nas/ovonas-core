@@ -182,10 +182,21 @@ pub fn status_for_code(code: &str) -> StatusCode {
     match code {
         codes::VALIDATION => StatusCode::BAD_REQUEST,
         codes::UNAUTHENTICATED | codes::REAUTH_FAILED => StatusCode::UNAUTHORIZED,
-        codes::FORBIDDEN | codes::REAUTH_REQUIRED | codes::CSRF => StatusCode::FORBIDDEN,
+        codes::FORBIDDEN | codes::REAUTH_REQUIRED | codes::CSRF | codes::USER_DISABLED => {
+            StatusCode::FORBIDDEN
+        }
+        codes::SETTINGS_UNSUPPORTED_KEY => StatusCode::BAD_REQUEST,
         codes::LOCKED => StatusCode::LOCKED,
-        codes::NOT_FOUND | codes::TASK_NOT_FOUND => StatusCode::NOT_FOUND,
+        codes::NOT_FOUND
+        | codes::TASK_NOT_FOUND
+        | codes::USER_NOT_FOUND
+        | codes::GROUP_NOT_FOUND
+        | codes::GROUP_MEMBER_NOT_FOUND => StatusCode::NOT_FOUND,
         codes::CONFLICT
+        | codes::USERNAME_TAKEN
+        | codes::USER_LAST_ADMIN
+        | codes::GROUP_NAME_TAKEN
+        | codes::GROUP_MEMBER_EXISTS
         | codes::STORAGE_DEVICE_BUSY
         | codes::RPC_TICKET_CONSUMED
         | codes::RPC_TICKET_INVALID
