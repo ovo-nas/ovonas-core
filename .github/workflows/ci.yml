@@ -37,6 +37,11 @@ jobs:
         with:
           repository: ovo-nas/ovonas-rpc
           path: ovonas-rpc
+      - name: 检出 ovonas-storage
+        uses: actions/checkout@v4
+        with:
+          repository: ovo-nas/ovonas-storage
+          path: ovonas-storage
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ovonas-core
