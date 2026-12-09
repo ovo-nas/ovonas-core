@@ -4,20 +4,44 @@
 //! 写入失败不会让业务请求失败，但一定会留下 `tracing` 错误日志——
 //! 审计丢失是严重问题，不能静默吞掉。
 
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
 use ovonas_common::audit::{Actor, AuditEvent, AuditOutcome, AuditSource};
 use ovonas_common::ids::AuditId;
 use sqlx::{Row, SqlitePool};
 
 /// 审计事件仓库。
+///
+/// 双写：SQLite（可查询、随管理状态备份）与 JSON Lines 文件（与 Helper 同格式，
+/// 便于集中收集，进程崩溃或数据库损坏时仍可追溯）。文件写失败只记日志。
 #[derive(Debug, Clone)]
 pub struct AuditLog {
     pool: SqlitePool,
+    file: Option<Arc<Mutex<Option<std::fs::File>>>>,
+    file_path: Option<PathBuf>,
 }
 
 impl AuditLog {
+    /// 只写数据库（测试与嵌入式场景）。
     #[must_use]
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            file: None,
+            file_path: None,
+        }
+    }
+
+    /// 数据库 + JSON Lines 文件双写。
+    #[must_use]
+    pub fn with_file(pool: SqlitePool, path: impl Into<PathBuf>) -> Self {
+        Self {
+            pool,
+            file: Some(Arc::new(Mutex::new(None))),
+            file_path: Some(path.into()),
+        }
     }
 
     /// 追加一条审计事件。
@@ -49,7 +73,52 @@ impl AuditLog {
         .execute(&self.pool)
         .await?;
 
+        self.append_file(event);
         Ok(())
+    }
+
+    /// 与 Helper 相同格式的 JSON Lines 追加；失败只告警。
+    fn append_file(&self, event: &AuditEvent) {
+        let (Some(file), Some(path)) = (&self.file, &self.file_path) else {
+            return;
+        };
+
+        let line = match serde_json::to_string(event) {
+            Ok(line) => line,
+            Err(error) => {
+                tracing::error!(error = %error, "审计事件序列化失败");
+                return;
+            }
+        };
+
+        let mut guard = match file.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        if guard.is_none() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                Ok(handle) => *guard = Some(handle),
+                Err(error) => {
+                    tracing::error!(path = %path.display(), error = %error, "审计日志文件不可写");
+                    return;
+                }
+            }
+        }
+
+        if let Some(handle) = guard.as_mut() {
+            if let Err(error) = writeln!(handle, "{line}").and_then(|()| handle.flush()) {
+                tracing::error!(path = %path.display(), error = %error, "审计日志文件写入失败");
+                *guard = None;
+            }
+        }
     }
 
     /// 便捷写入：失败只记日志。

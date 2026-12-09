@@ -24,6 +24,8 @@ pub enum DbError {
     Migrate(#[source] MigrateError),
     #[error("升级前备份失败：{0}")]
     Backup(#[source] sqlx::Error),
+    #[error("查询迁移状态失败：{0}")]
+    Query(#[source] sqlx::Error),
 }
 
 /// 打开（必要时创建）数据库连接池。
@@ -59,6 +61,30 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), DbError> {
         .run(pool)
         .await
         .map_err(DbError::Migrate)
+}
+
+/// 是否存在尚未应用的迁移。
+///
+/// 只在"确实要升级"时备份：避免每次重启都产生一份无意义的数据库快照。
+/// `_sqlx_migrations` 不存在视为首次迁移（需要备份保护已有数据文件）。
+pub async fn has_pending_migrations(pool: &SqlitePool) -> Result<bool, DbError> {
+    let migrator = sqlx::migrate!("./migrations");
+    let known: std::collections::HashSet<i64> = migrator.iter().map(|m| m.version).collect();
+
+    let applied: Vec<i64> =
+        match sqlx::query_scalar::<_, i64>("SELECT version FROM _sqlx_migrations")
+            .fetch_all(pool)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(sqlx::Error::Database(error)) if error.message().contains("no such table") => {
+                return Ok(true);
+            }
+            Err(error) => return Err(DbError::Query(error)),
+        };
+
+    let applied: std::collections::HashSet<i64> = applied.into_iter().collect();
+    Ok(!known.is_subset(&applied))
 }
 
 /// 判断数据库文件是否存在且非空（用于决定是否需要升级前备份）。

@@ -63,7 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 3. 打开数据库；只有在文件已存在且非空时才做升级前备份。
     let had_database = db::has_existing_database(&config.database);
     let pool = db::connect(&config.database).await?;
-    if had_database {
+    if had_database && db::has_pending_migrations(&pool).await? {
         match db::backup_database(&pool, &config.database).await {
             Ok(Some(path)) => tracing::info!(backup = %path.display(), "升级前已备份数据库"),
             Ok(None) => {}

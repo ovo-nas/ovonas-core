@@ -65,7 +65,7 @@ impl AppState {
 
         Self {
             tasks: TaskManager::new(db.clone()),
-            audit: AuditLog::new(db.clone()),
+            audit: AuditLog::with_file(db.clone(), config.logging.audit_log.clone()),
             sessions,
             throttle,
             helper,
