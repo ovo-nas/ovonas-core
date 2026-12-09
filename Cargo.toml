@@ -1,0 +1,55 @@
+[package]
+name = "ovonas-core"
+description = "ovoNAS Core：非特权 API 服务、会话与 RBAC、任务调度、Web UI 托管"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "AGPL-3.0-or-later"
+authors = ["ovoNAS contributors"]
+repository = "https://github.com/ovo-nas/ovonas-core"
+
+[lib]
+name = "ovonas_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ovonas-core"
+path = "src/main.rs"
+
+[dependencies]
+ovonas-common = { path = "../ovonas-common" }
+ovonas-rpc = { path = "../ovonas-rpc" }
+axum = "0.8"
+# `util` 仅用于测试里的 `ServiceExt::oneshot`；对发布产物的体积没有影响。
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "fs", "cors", "limit"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono", "uuid", "migrate", "macros"], default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid"] }
+argon2 = "0.5"
+rand = "0.8"
+sha2 = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
+# SSE 需要 `Stream`：workspace 里没有声明，按 ADR-0001 的例外规则在这里固定版本。
+futures-util = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs", "process", "test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+todo = "warn"
+unwrap_used = "warn"
+expect_used = "warn"

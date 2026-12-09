@@ -1,0 +1,44 @@
+//! `GET /api/v1/system/info`：经 Helper 读取宿主机信息。
+//!
+//! Core 自己不以任何特权身份读 `/proc`，所有系统信息都来自 Helper（§16 依赖规则）。
+
+use axum::Json;
+use axum::extract::State;
+use ovonas_common::auth::Permission;
+use ovonas_common::rpc::{GetSystemInfoParams, Request, RpcRequest, RpcResult};
+
+use crate::api::auth::AuthUser;
+use crate::api::dto::SystemInfoView;
+use crate::app::AppState;
+use crate::error::ApiError;
+
+/// `GET /api/v1/system/info`
+#[utoipa::path(
+    get,
+    path = "/api/v1/system/info",
+    tag = "system",
+    responses(
+        (status = 200, description = "系统信息", body = SystemInfoView),
+        (status = 401, description = "未认证", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 503, description = "Helper 不可用", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+pub async fn system_info(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<SystemInfoView>, ApiError> {
+    auth.require(Permission::SystemView)?;
+
+    let request = Request::new(RpcRequest::GetSystemInfo(GetSystemInfoParams {}));
+    match state.helper.call(&request).await? {
+        RpcResult::SystemInfo(info) => Ok(Json(SystemInfoView::from(info))),
+        RpcResult::Denied(problem) => Err(ApiError::from_problem(problem)),
+        other => {
+            tracing::error!(
+                got = %crate::api::rpc_result_kind(&other),
+                "Helper 对 GetSystemInfo 返回了意外载荷"
+            );
+            Err(ApiError::internal("Helper 返回了意外的响应类型"))
+        }
+    }
+}
