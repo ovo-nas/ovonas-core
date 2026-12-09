@@ -18,7 +18,10 @@ async fn temp_pool() -> (tempfile::TempDir, sqlx::SqlitePool) {
         .connect_with(options)
         .await
         .expect("connect");
-    sqlx::migrate!("./migrations").run(&pool).await.expect("migrate");
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("migrate");
     (dir, pool)
 }
 
@@ -52,9 +55,11 @@ async fn audit_is_written_to_database_and_file_with_same_id() {
 #[tokio::test]
 async fn pending_migrations_is_false_after_migrate_and_true_on_fresh_database() {
     let (_dir, pool) = temp_pool().await;
-    assert!(!ovonas_core::db::has_pending_migrations(&pool)
-        .await
-        .expect("查询"));
+    assert!(
+        !ovonas_core::db::has_pending_migrations(&pool)
+            .await
+            .expect("查询")
+    );
 
     // 全新文件没有 `_sqlx_migrations`，应视为"有未应用迁移"（需要升级前备份）。
     let fresh_dir = tempfile::tempdir().expect("tempdir");
@@ -66,7 +71,9 @@ async fn pending_migrations_is_false_after_migrate_and_true_on_fresh_database() 
         .connect_with(fresh)
         .await
         .expect("connect");
-    assert!(ovonas_core::db::has_pending_migrations(&fresh_pool)
-        .await
-        .expect("查询"));
+    assert!(
+        ovonas_core::db::has_pending_migrations(&fresh_pool)
+            .await
+            .expect("查询")
+    );
 }
