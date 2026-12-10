@@ -16,7 +16,6 @@ use ovonas_common::config::Config;
 use ovonas_rpc::HelperClient;
 use sqlx::SqlitePool;
 use tower_http::cors::{AllowOrigin, CorsLayer};
-use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
@@ -27,9 +26,6 @@ use crate::session::cookie::{self, SESSION_COOKIE};
 use crate::session::login::LoginThrottle;
 use crate::storage::StorageRepository;
 use crate::tasks::{StorageTaskRunner, TaskManager};
-
-/// 单次 HTTP 请求体上限。业务接口只收小 JSON，大文件走独立通道（ADR-0009）。
-const MAX_REQUEST_BODY: usize = 1024 * 1024;
 
 /// 全应用共享状态。字段全部可廉价克隆（`Arc` / 连接池句柄 / `Clone` 结构）。
 #[derive(Debug, Clone)]
@@ -117,8 +113,7 @@ pub fn router(state: AppState) -> Router {
         // 未版本化的健康检查别名（systemd / 反向代理探针常用）。
         .route("/api/health", get(crate::api::health::health))
         .fallback_service(static_files)
-        .layer(TraceLayer::new_for_http())
-        .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY));
+        .layer(TraceLayer::new_for_http());
 
     if let Some(cors) = dev_cors(&state.config.web.dev_origins) {
         app = app.layer(cors);

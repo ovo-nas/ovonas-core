@@ -466,6 +466,7 @@ fn parse_operation_kind(value: &str) -> Option<OperationKind> {
         "app.update" => Op::AppUpdate,
         "app.uninstall" => Op::AppUninstall,
         "config.restore" => Op::ConfigRestore,
+        "file.delete" => Op::FileDelete,
         "file.purge" => Op::FilePurge,
         "user.create" => Op::UserCreate,
         "user.delete" => Op::UserDelete,

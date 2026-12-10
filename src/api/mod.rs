@@ -8,6 +8,7 @@
 pub mod audit;
 pub mod auth;
 pub mod dto;
+pub mod files;
 pub mod groups;
 pub mod health;
 pub mod openapi;
@@ -18,6 +19,7 @@ pub mod tasks;
 pub mod users;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 
 use crate::app::AppState;
@@ -56,6 +58,19 @@ pub fn router() -> Router<AppState> {
             "/settings",
             get(settings::get_settings).patch(settings::update_settings),
         )
+        .route(
+            "/storage/pools/{id}/files",
+            get(files::list_files)
+                .put(files::upload_file)
+                .delete(files::delete_file)
+                // 上传是流式的：不能让 axum 的默认 2 MiB 缓冲上限把大文件挡掉。
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/storage/pools/{id}/files/content",
+            get(files::download_file),
+        )
+        .route("/storage/pools/{id}/dirs", post(files::create_directory))
         .route("/storage/devices", get(storage::list_devices))
         .route(
             "/storage/devices/{stable_id}/wipe",
@@ -98,6 +113,7 @@ pub(crate) fn rpc_result_kind(result: &ovonas_common::rpc::RpcResult) -> &'stati
         RpcResult::Dependencies(_) => "dependencies",
         RpcResult::StorageDevices(_) => "storage_devices",
         RpcResult::StorageOperation(_) => "storage_operation",
+        RpcResult::File(_) => "file",
         RpcResult::Denied(_) => "denied",
     }
 }

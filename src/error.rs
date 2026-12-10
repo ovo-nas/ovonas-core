@@ -180,7 +180,7 @@ impl From<ClientError> for ApiError {
 #[must_use]
 pub fn status_for_code(code: &str) -> StatusCode {
     match code {
-        codes::VALIDATION => StatusCode::BAD_REQUEST,
+        codes::VALIDATION | codes::FILE_PATH_INVALID => StatusCode::BAD_REQUEST,
         codes::UNAUTHENTICATED | codes::REAUTH_FAILED => StatusCode::UNAUTHORIZED,
         codes::FORBIDDEN | codes::REAUTH_REQUIRED | codes::CSRF | codes::USER_DISABLED => {
             StatusCode::FORBIDDEN
@@ -193,7 +193,8 @@ pub fn status_for_code(code: &str) -> StatusCode {
         | codes::GROUP_NOT_FOUND
         | codes::GROUP_MEMBER_NOT_FOUND
         | codes::STORAGE_POOL_NOT_FOUND
-        | codes::STORAGE_DEVICE_UNKNOWN => StatusCode::NOT_FOUND,
+        | codes::STORAGE_DEVICE_UNKNOWN
+        | codes::FILE_NOT_FOUND => StatusCode::NOT_FOUND,
         codes::CONFLICT
         | codes::USERNAME_TAKEN
         | codes::USER_LAST_ADMIN
@@ -205,6 +206,8 @@ pub fn status_for_code(code: &str) -> StatusCode {
         | codes::RPC_TICKET_EXPIRED
         | codes::RPC_TARGET_MISMATCH
         | codes::RPC_PEER_REJECTED => StatusCode::FORBIDDEN,
+        codes::FILE_IDENTITY_UNMAPPED | codes::FILE_CONFLICT => StatusCode::CONFLICT,
+        codes::FILE_IO_ERROR => StatusCode::INTERNAL_SERVER_ERROR,
         codes::STORAGE_UNSUPPORTED
         | codes::STORAGE_PLAN_BLOCKED
         | codes::STORAGE_COMMAND_REJECTED

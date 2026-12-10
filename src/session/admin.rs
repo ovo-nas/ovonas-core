@@ -63,6 +63,7 @@ pub async fn upsert_user(
     password: &SecretString,
     role: Role,
     host_uid: Option<u32>,
+    host_gid: Option<u32>,
     argon2: &Argon2Config,
 ) -> Result<i64, ApiError> {
     let username = username.trim();
@@ -75,12 +76,13 @@ pub async fn upsert_user(
     let now = chrono::Utc::now().to_rfc3339();
 
     sqlx::query(
-        "INSERT INTO users (username, password_hash, role, host_uid, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
+        "INSERT INTO users (username, password_hash, role, host_uid, host_gid, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) \
          ON CONFLICT (username) DO UPDATE SET \
             password_hash = excluded.password_hash, \
             role = excluded.role, \
             host_uid = COALESCE(excluded.host_uid, users.host_uid), \
+            host_gid = COALESCE(excluded.host_gid, users.host_gid), \
             disabled = 0, \
             updated_at = excluded.updated_at",
     )
@@ -88,6 +90,7 @@ pub async fn upsert_user(
     .bind(password_hash)
     .bind(role.as_str())
     .bind(host_uid.map(i64::from))
+    .bind(host_gid.map(i64::from))
     .bind(now)
     .execute(pool)
     .await
@@ -120,7 +123,31 @@ pub async fn bootstrap_from_env(
     pool: &SqlitePool,
     argon2: &Argon2Config,
 ) -> Result<Option<String>, ApiError> {
+    // 开发者体验：允许显式映射宿主机 UID/GID，文件浏览器才能以真实身份执行。
+    let host_uid = std::env::var("OVONAS_BOOTSTRAP_ADMIN_UID")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok());
+    let host_gid = std::env::var("OVONAS_BOOTSTRAP_ADMIN_GID")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok());
+
     if count(pool).await.map_err(ApiError::from)? > 0 {
+        // 已有数据库：只在账号尚未映射时补齐，避免覆盖用户在界面里改过的值。
+        if let (Some(uid), Some(gid)) = (host_uid, host_gid) {
+            let username =
+                std::env::var("OVONAS_BOOTSTRAP_ADMIN_USER").unwrap_or_else(|_| "admin".to_owned());
+            sqlx::query(
+                "UPDATE users SET host_uid = ?1, host_gid = ?2, updated_at = ?3 \
+                 WHERE username = ?4 AND host_uid IS NULL AND host_gid IS NULL",
+            )
+            .bind(i64::from(uid))
+            .bind(i64::from(gid))
+            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(&username)
+            .execute(pool)
+            .await
+            .map_err(ApiError::from)?;
+        }
         return Ok(None);
     }
     let Ok(password) = std::env::var("OVONAS_BOOTSTRAP_ADMIN_PASSWORD") else {
@@ -132,6 +159,15 @@ pub async fn bootstrap_from_env(
     let username =
         std::env::var("OVONAS_BOOTSTRAP_ADMIN_USER").unwrap_or_else(|_| "admin".to_owned());
     let secret = SecretString::new(password);
-    upsert_user(pool, &username, &secret, Role::Administrator, None, argon2).await?;
+    upsert_user(
+        pool,
+        &username,
+        &secret,
+        Role::Administrator,
+        host_uid,
+        host_gid,
+        argon2,
+    )
+    .await?;
     Ok(Some(username))
 }

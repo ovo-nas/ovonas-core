@@ -1,0 +1,581 @@
+//! `/api/v1/storage/pools/{id}/files/*`：文件浏览、上传、下载、新建目录与删除。
+//!
+//! Core **不直接访问用户数据**（ADR-0003）：
+//! * 只把 `pool_id + mount_path + 相对路径 + 目标 UID/GID` 交给 Helper；
+//! * 上传/下载用分块 RPC 流式转发（ADR-0019），Core 不落盘、不缓存整个文件；
+//! * 删除必须先 `POST /auth/reauth` 获得一次性票据，票据绑定
+//!   `file.delete + <pool>:<path> + 摘要`，Helper 会独立重算并消费。
+
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt;
+use ovonas_common::audit::{AuditEvent, AuditOutcome, AuditSource};
+use ovonas_common::auth::Permission;
+use ovonas_common::error::{Problem, codes};
+use ovonas_common::ids::PoolId;
+use ovonas_common::rpc::{
+    FILE_CHUNK_MAX, FileDeleteParams, FileDeleteResult, FileEntry, FileIdentity, FileListParams,
+    FileListResult, FileMkdirParams, FileOperationResult, FileReadChunkParams, FileReadCloseParams,
+    FileReadOpenParams, FileWriteAbortParams, FileWriteChunkParams, FileWriteCloseParams,
+    FileWriteOpenParams, OperationKind, Request, RpcRequest, RpcResult, TicketToken, TicketUse,
+    decode_file_chunk, file_delete_digest, file_target,
+};
+use serde::Deserialize;
+
+use crate::api::auth::AuthUser;
+use crate::app::AppState;
+use crate::error::ApiError;
+
+/// 一次性票据与客户端摘要头（与 storage 的契约一致）。
+const TICKET_HEADER: &str = "x-ovonas-ticket";
+const DIGEST_HEADER: &str = "x-ovonas-digest";
+
+/// 文件列表查询参数。
+#[derive(Debug, Deserialize)]
+pub struct FileQuery {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub offset: u32,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub overwrite: Option<bool>,
+}
+
+/// 新建目录请求。兼容两种形态：
+/// * `{ "path": "<父目录>", "name": "<目录名>" }`（Web）
+/// * `{ "path": "<完整路径>" }`（CLI）
+#[derive(Debug, Deserialize)]
+pub struct MkdirRequest {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+fn parse_pool(raw: &str) -> Result<PoolId, ApiError> {
+    raw.trim().parse::<PoolId>().map_err(|_| {
+        ApiError::from_problem(
+            Problem::new(codes::STORAGE_POOL_NOT_FOUND, "存储池记录不存在")
+                .with_detail(format!("{raw} 不是合法 UUID")),
+        )
+    })
+}
+
+async fn load_pool(state: &AppState, raw: &str) -> Result<crate::storage::PoolRecord, ApiError> {
+    state.storage.get(parse_pool(raw)?).await
+}
+
+/// 读取当前会话用户在宿主机上的身份映射与附加组。
+async fn load_identity(state: &AppState, auth: &AuthUser) -> Result<FileIdentity, ApiError> {
+    use sqlx::Row;
+
+    let row = sqlx::query("SELECT host_uid, host_gid FROM users WHERE id = ?1 AND disabled = 0")
+        .bind(auth.session.user.id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::from_problem(Problem::new(codes::FORBIDDEN, "账号已停用")))?;
+
+    let host_uid: Option<i64> = row.try_get("host_uid").map_err(ApiError::from)?;
+    let host_gid: Option<i64> = row.try_get("host_gid").map_err(ApiError::from)?;
+    let (Some(uid), Some(gid)) = (host_uid, host_gid) else {
+        return Err(ApiError::from_problem(
+            Problem::new(
+                codes::FILE_IDENTITY_UNMAPPED,
+                "当前账号未映射宿主机 UID/GID，无法执行文件操作",
+            )
+            .with_detail("请在用户管理中为账号设置 host_uid 与 host_gid"),
+        ));
+    };
+    let uid = u32::try_from(uid).map_err(|_| {
+        ApiError::from_problem(Problem::new(
+            codes::FILE_IDENTITY_UNMAPPED,
+            "host_uid 超出范围",
+        ))
+    })?;
+    let gid = u32::try_from(gid).map_err(|_| {
+        ApiError::from_problem(Problem::new(
+            codes::FILE_IDENTITY_UNMAPPED,
+            "host_gid 超出范围",
+        ))
+    })?;
+
+    let groups: Vec<i64> = sqlx::query_scalar(
+        "SELECT g.gid FROM groups g JOIN group_members m ON m.group_id = g.id \
+         WHERE m.user_id = ?1 ORDER BY g.gid",
+    )
+    .bind(auth.session.user.id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(ApiError::from)?;
+
+    Ok(FileIdentity {
+        uid,
+        gid,
+        groups: groups
+            .into_iter()
+            .filter_map(|value| u32::try_from(value).ok())
+            .collect(),
+        username: Some(auth.session.user.username.clone()),
+    })
+}
+
+async fn call_file(state: &AppState, request: RpcRequest) -> Result<FileOperationResult, ApiError> {
+    match state.helper.call(&Request::new(request)).await {
+        Ok(RpcResult::File(result)) => Ok(result),
+        Ok(other) => Err(ApiError::internal(format!(
+            "Helper 返回了非文件结果：{other:?}"
+        ))),
+        Err(ovonas_rpc::ClientError::Denied(problem)) => Err(ApiError::from_problem(problem)),
+        Err(error) => Err(ApiError::unavailable(error.to_string())),
+    }
+}
+
+fn normalize_path(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    let trimmed = trimmed.trim_start_matches('/');
+    if trimmed.contains('\0') {
+        return Err(ApiError::from_problem(Problem::new(
+            codes::FILE_PATH_INVALID,
+            "路径包含 NUL",
+        )));
+    }
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.split('/').any(|part| part == ".." || part == ".") {
+        return Err(ApiError::from_problem(Problem::new(
+            codes::FILE_PATH_INVALID,
+            "路径不能包含 . 或 ..",
+        )));
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+fn require_path(query: &FileQuery) -> Result<String, ApiError> {
+    let path = normalize_path(&query.path)?;
+    if path.is_empty() {
+        return Err(ApiError::from_problem(Problem::new(
+            codes::FILE_PATH_INVALID,
+            "该操作需要文件路径",
+        )));
+    }
+    Ok(path)
+}
+
+/// `GET /storage/pools/{id}/files?path=&offset=&limit=`
+pub async fn list_files(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(pool_id): Path<String>,
+    Query(query): Query<FileQuery>,
+) -> Result<Json<FileListResult>, ApiError> {
+    auth.require(Permission::FileRead)?;
+    let pool = load_pool(&state, &pool_id).await?;
+    let identity = load_identity(&state, &auth).await?;
+    let path = normalize_path(&query.path)?;
+
+    let result = call_file(
+        &state,
+        RpcRequest::FileList(FileListParams {
+            pool_id: pool.id.to_string(),
+            mount_path: pool.mount_path,
+            path,
+            offset: query.offset,
+            limit: query.limit,
+            identity,
+        }),
+    )
+    .await?;
+    match result {
+        FileOperationResult::Listing(listing) => Ok(Json(listing)),
+        _ => Err(ApiError::internal("Helper 返回了错误的文件结果类型")),
+    }
+}
+
+/// `POST /storage/pools/{id}/dirs`
+pub async fn create_directory(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(pool_id): Path<String>,
+    Json(request): Json<MkdirRequest>,
+) -> Result<Json<FileEntry>, ApiError> {
+    auth.require(Permission::FileWrite)?;
+    let pool = load_pool(&state, &pool_id).await?;
+    let identity = load_identity(&state, &auth).await?;
+
+    let (parent, name) = match request.name {
+        Some(name) => (normalize_path(&request.path)?, name),
+        None => {
+            let full = normalize_path(&request.path)?;
+            let (parent, name) = full
+                .rsplit_once('/')
+                .map_or(("", full.as_str()), |(parent, name)| (parent, name));
+            (parent.to_owned(), name.to_owned())
+        }
+    };
+    if name.is_empty() {
+        return Err(ApiError::from_problem(Problem::new(
+            codes::FILE_PATH_INVALID,
+            "目录名不能为空",
+        )));
+    }
+
+    let result = call_file(
+        &state,
+        RpcRequest::FileMkdir(FileMkdirParams {
+            pool_id: pool.id.to_string(),
+            mount_path: pool.mount_path,
+            parent,
+            name,
+            identity,
+        }),
+    )
+    .await?;
+    match result {
+        FileOperationResult::Entry(entry) => Ok(Json(entry)),
+        _ => Err(ApiError::internal("Helper 返回了错误的目录结果类型")),
+    }
+}
+
+/// `DELETE /storage/pools/{id}/files?path=`
+pub async fn delete_file(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(pool_id): Path<String>,
+    Query(query): Query<FileQuery>,
+    headers: HeaderMap,
+) -> Result<Json<FileDeleteResult>, ApiError> {
+    auth.require(Permission::FileWrite)?;
+    let pool = load_pool(&state, &pool_id).await?;
+    let identity = load_identity(&state, &auth).await?;
+    let path = require_path(&query)?;
+
+    let ticket = headers
+        .get(TICKET_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ApiError::from_problem(
+                Problem::new(codes::REAUTH_REQUIRED, "缺少二次认证票据").with_detail(format!(
+                    "先调用 POST /api/v1/auth/reauth（op={}）",
+                    OperationKind::FileDelete.as_str()
+                )),
+            )
+        })?;
+
+    let target = file_target(&pool.id.to_string(), &path);
+    let digest = file_delete_digest(&pool.id.to_string(), &path);
+    if let Some(declared) = headers
+        .get(DIGEST_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if declared != digest {
+            return Err(ApiError::from_problem(
+                Problem::new(codes::VALIDATION, "客户端摘要与 Core 计算结果不一致")
+                    .with_detail(format!("声明 {declared}，期望 {digest}")),
+            ));
+        }
+    }
+
+    let result = call_file(
+        &state,
+        RpcRequest::FileDelete(FileDeleteParams {
+            ticket: TicketUse {
+                token: TicketToken::new(ticket.to_owned()),
+                op: OperationKind::FileDelete,
+                target: target.clone(),
+                operation_digest: digest,
+            },
+            pool_id: pool.id.to_string(),
+            mount_path: pool.mount_path,
+            path: path.clone(),
+            identity,
+        }),
+    )
+    .await;
+
+    let outcome = if result.is_ok() {
+        AuditOutcome::Success
+    } else {
+        AuditOutcome::Failure
+    };
+    state
+        .audit
+        .record_lossy(
+            &AuditEvent::new(AuditSource::Core, auth.actor(), "file.delete")
+                .with_target(target)
+                .with_outcome(outcome)
+                .with_detail(serde_json::json!({ "pool": pool.id.to_string(), "path": path })),
+        )
+        .await;
+
+    match result? {
+        FileOperationResult::Delete(deleted) => Ok(Json(deleted)),
+        _ => Err(ApiError::internal("Helper 返回了错误的删除结果类型")),
+    }
+}
+
+/// `PUT /storage/pools/{id}/files?path=&overwrite=`
+///
+/// 请求体是原始字节流；按 512 KiB 分块转发给 Helper，Core 不缓存整个文件。
+pub async fn upload_file(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(pool_id): Path<String>,
+    Query(query): Query<FileQuery>,
+    body: Body,
+) -> Result<Json<FileEntry>, ApiError> {
+    auth.require(Permission::FileWrite)?;
+    let pool = load_pool(&state, &pool_id).await?;
+    let identity = load_identity(&state, &auth).await?;
+    let path = require_path(&query)?;
+
+    let opened = call_file(
+        &state,
+        RpcRequest::FileWriteOpen(FileWriteOpenParams {
+            pool_id: pool.id.to_string(),
+            mount_path: pool.mount_path,
+            path: path.clone(),
+            overwrite: query.overwrite.unwrap_or(false),
+            mode: Some(0o644),
+            identity,
+        }),
+    )
+    .await?;
+    let FileOperationResult::WriteOpen(opened) = opened else {
+        return Err(ApiError::internal("Helper 返回了错误的上传会话"));
+    };
+    let session_id = opened.session_id;
+
+    let mut stream = body.into_data_stream();
+    let mut buffer: Vec<u8> = Vec::with_capacity(FILE_CHUNK_MAX as usize);
+    let mut offset: u64 = 0;
+    let mut failure: Option<ApiError> = None;
+
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(bytes) => {
+                buffer.extend_from_slice(&bytes);
+                while buffer.len() >= FILE_CHUNK_MAX as usize {
+                    let rest = buffer.split_off(FILE_CHUNK_MAX as usize);
+                    let part = std::mem::replace(&mut buffer, rest);
+                    if let Err(error) = write_chunk(&state, &session_id, offset, &part).await {
+                        failure = Some(error);
+                        break;
+                    }
+                    offset += part.len() as u64;
+                }
+                if failure.is_some() {
+                    break;
+                }
+            }
+            Err(error) => {
+                failure = Some(ApiError::from_problem(
+                    Problem::new(codes::FILE_IO_ERROR, "读取上传请求体失败")
+                        .with_detail(error.to_string()),
+                ));
+                break;
+            }
+        }
+    }
+
+    if failure.is_none() && !buffer.is_empty() {
+        if let Err(error) = write_chunk(&state, &session_id, offset, &buffer).await {
+            failure = Some(error);
+        }
+    }
+
+    if let Some(error) = failure {
+        let _ = abort_write(&state, &session_id).await;
+        return Err(error);
+    }
+
+    let closed = call_file(
+        &state,
+        RpcRequest::FileWriteClose(FileWriteCloseParams {
+            session_id: session_id.clone(),
+        }),
+    )
+    .await;
+    match closed {
+        Ok(FileOperationResult::WriteClose(entry)) => Ok(Json(entry)),
+        Ok(_) => Err(ApiError::internal("Helper 返回了错误的上传结果类型")),
+        Err(error) => {
+            let _ = abort_write(&state, &session_id).await;
+            Err(error)
+        }
+    }
+}
+
+async fn write_chunk(
+    state: &AppState,
+    session_id: &str,
+    offset: u64,
+    bytes: &[u8],
+) -> Result<(), ApiError> {
+    let result = call_file(
+        state,
+        RpcRequest::FileWriteChunk(FileWriteChunkParams {
+            session_id: session_id.to_owned(),
+            offset,
+            data: ovonas_common::rpc::encode_file_chunk(bytes),
+        }),
+    )
+    .await?;
+    match result {
+        FileOperationResult::WriteChunk(_) => Ok(()),
+        _ => Err(ApiError::internal("Helper 返回了错误的上传分块结果")),
+    }
+}
+
+async fn abort_write(state: &AppState, session_id: &str) -> Result<(), ApiError> {
+    let _ = call_file(
+        state,
+        RpcRequest::FileWriteAbort(FileWriteAbortParams {
+            session_id: session_id.to_owned(),
+        }),
+    )
+    .await;
+    Ok(())
+}
+
+/// `GET /storage/pools/{id}/files/content?path=`
+pub async fn download_file(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(pool_id): Path<String>,
+    Query(query): Query<FileQuery>,
+) -> Result<Response, ApiError> {
+    auth.require(Permission::FileRead)?;
+    let pool = load_pool(&state, &pool_id).await?;
+    let identity = load_identity(&state, &auth).await?;
+    let path = require_path(&query)?;
+
+    let opened = call_file(
+        &state,
+        RpcRequest::FileReadOpen(FileReadOpenParams {
+            pool_id: pool.id.to_string(),
+            mount_path: pool.mount_path,
+            path: path.clone(),
+            identity,
+        }),
+    )
+    .await?;
+    let FileOperationResult::ReadOpen(opened) = opened else {
+        return Err(ApiError::internal("Helper 返回了错误的下载会话"));
+    };
+
+    let helper = state.helper.clone();
+    let session_id = opened.session_id;
+    let size = opened.size;
+    let stream = futures_util::stream::try_unfold(
+        (helper, session_id, size, 0u64),
+        |(helper, session_id, size, offset)| async move {
+            if offset >= size {
+                let _ = helper
+                    .call(&Request::new(RpcRequest::FileReadClose(
+                        FileReadCloseParams { session_id },
+                    )))
+                    .await;
+                return Ok::<_, ApiError>(None);
+            }
+            let len = (size - offset).min(u64::from(FILE_CHUNK_MAX)) as u32;
+            let response = helper
+                .call(&Request::new(RpcRequest::FileReadChunk(
+                    FileReadChunkParams {
+                        session_id: session_id.clone(),
+                        offset,
+                        len,
+                    },
+                )))
+                .await;
+            let result = match response {
+                Ok(RpcResult::File(result)) => result,
+                Ok(_) => return Err(ApiError::internal("Helper 返回了错误的下载分块结果")),
+                Err(ovonas_rpc::ClientError::Denied(problem)) => {
+                    return Err(ApiError::from_problem(problem));
+                }
+                Err(error) => return Err(ApiError::unavailable(error.to_string())),
+            };
+            let FileOperationResult::ReadChunk(chunk) = result else {
+                return Err(ApiError::internal("Helper 返回了错误的下载分块"));
+            };
+            let bytes = decode_file_chunk(&chunk.data).map_err(ApiError::from_problem)?;
+            let next = offset + bytes.len() as u64;
+            Ok(Some((
+                axum::body::Bytes::from(bytes),
+                (helper, session_id, size, next),
+            )))
+        },
+    );
+
+    let filename = path.rsplit('/').next().unwrap_or("download");
+    let disposition = format!("attachment; filename*=UTF-8''{}", percent_encode(filename));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, size.to_string())
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .body(Body::from_stream(stream))
+        .map_err(|error| ApiError::internal(format!("构造下载响应失败：{error}")))
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.as_bytes() {
+        let safe =
+            byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~' | b' ');
+        if safe {
+            if *byte == b' ' {
+                out.push_str("%20");
+            } else {
+                out.push(char::from(*byte));
+            }
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// 让 `IntoResponse` 在类型推导中可见（handler 返回 `Result<Response, ApiError>`）。
+#[allow(dead_code)]
+fn _assert_into_response<T: IntoResponse>() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_relative_paths() {
+        assert_eq!(normalize_path("/docs/a.txt").expect("ok"), "docs/a.txt");
+        assert_eq!(normalize_path("docs//a.txt").expect("ok"), "docs//a.txt");
+        assert!(normalize_path("docs/../etc").is_err());
+        assert!(normalize_path("a\0b").is_err());
+    }
+
+    #[test]
+    fn splits_cli_full_path() {
+        let full = "docs/a.txt";
+        let (parent, name) = full
+            .rsplit_once('/')
+            .map_or(("", full), |(parent, name)| (parent, name));
+        assert_eq!(parent, "docs");
+        assert_eq!(name, "a.txt");
+    }
+
+    #[test]
+    fn encodes_content_disposition() {
+        assert_eq!(percent_encode("a b.txt"), "a%20b.txt");
+        assert_eq!(percent_encode("中文.txt"), "%E4%B8%AD%E6%96%87.txt");
+    }
+}

@@ -131,6 +131,7 @@ impl TestApp {
             &SecretString::new(ADMIN_PASSWORD),
             Role::Administrator,
             Some(1000),
+            Some(1000),
             argon2,
         )
         .await
@@ -141,6 +142,7 @@ impl TestApp {
             &SecretString::new(VIEWER_PASSWORD),
             Role::ReadOnly,
             None,
+            None,
             argon2,
         )
         .await
@@ -150,6 +152,7 @@ impl TestApp {
             "operator",
             &SecretString::new(OPERATOR_PASSWORD),
             Role::Operator,
+            None,
             None,
             argon2,
         )
