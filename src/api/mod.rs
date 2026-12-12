@@ -13,6 +13,7 @@ pub mod groups;
 pub mod health;
 pub mod openapi;
 pub mod settings;
+pub mod shares;
 pub mod storage;
 pub mod system;
 pub mod tasks;
@@ -57,6 +58,16 @@ pub fn router() -> Router<AppState> {
         .route(
             "/settings",
             get(settings::get_settings).patch(settings::update_settings),
+        )
+        .route(
+            "/shares",
+            get(shares::list_shares).post(shares::create_share),
+        )
+        .route(
+            "/shares/{id}",
+            get(shares::get_share)
+                .patch(shares::update_share)
+                .delete(shares::delete_share),
         )
         .route(
             "/storage/pools/{id}/files",
@@ -114,6 +125,7 @@ pub(crate) fn rpc_result_kind(result: &ovonas_common::rpc::RpcResult) -> &'stati
         RpcResult::StorageDevices(_) => "storage_devices",
         RpcResult::StorageOperation(_) => "storage_operation",
         RpcResult::Identity(_) => "identity",
+        RpcResult::Smb(_) => "smb",
         RpcResult::File(_) => "file",
         RpcResult::Denied(_) => "denied",
     }

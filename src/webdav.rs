@@ -1,0 +1,551 @@
+//! 内置 WebDAV 服务（§6）。
+//!
+//! * HTTP Basic Auth：ovoNAS 用户名 + Argon2 密码；
+//! * URL `/{share_name}/{path}` 映射到共享的池内目录；
+//! * 文件 I/O 全部经 [`FileAccess`] → Helper，Core 不直接碰用户数据；
+//! * `read_only` 共享拒绝所有写方法；删除进回收站。
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use bytes::Buf;
+use dav_server::DavHandler;
+use dav_server::davpath::DavPath;
+use dav_server::fakels::FakeLs;
+use dav_server::fs::{
+    DavDirEntry, DavFile, DavFileSystem, DavMetaData, FsError, FsFuture, FsStream, OpenOptions,
+    ReadDirMeta,
+};
+use ovonas_common::error::codes;
+use ovonas_common::rpc::FileEntry;
+use ovonas_common::secret::SecretString;
+
+use crate::app::AppState;
+use crate::error::ApiError;
+use crate::file_access::FileAccess;
+use crate::shares::{self, ShareProtocol, ShareRecord};
+use crate::users;
+
+/// 启动 WebDAV 服务；绑定失败只记录错误，不阻塞 Core 主服务。
+pub async fn run(state: AppState) {
+    let bind = state.config.shares.webdav_bind.clone();
+    let listener = match tokio::net::TcpListener::bind(&bind).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::error!(bind, %error, "WebDAV 监听失败");
+            return;
+        }
+    };
+    tracing::info!(bind, "WebDAV 服务已启动");
+    let app = Router::new().fallback(any(handle)).with_state(state);
+    if let Err(error) = axum::serve(listener, app).await {
+        tracing::error!(%error, "WebDAV 服务退出");
+    }
+}
+
+async fn handle(State(state): State<AppState>, request: Request) -> Response {
+    let path = request.uri().path().to_owned();
+    let share_name = path
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+
+    if share_name.is_empty() {
+        return (StatusCode::OK, "ovoNAS WebDAV\n").into_response();
+    }
+
+    let Some((username, password)) = basic_auth(request.headers()) else {
+        return unauthorized();
+    };
+
+    let user = match authenticate(&state, &username, &password).await {
+        Ok(user) => user,
+        Err(_) => return unauthorized(),
+    };
+
+    let share = match find_share(&state, &share_name).await {
+        Ok(share) => share,
+        Err(status) => return (status, "共享不存在或已停用\n").into_response(),
+    };
+    if !allowed(&state, &share, user.id).await {
+        return (StatusCode::FORBIDDEN, "无权访问该共享\n").into_response();
+    }
+
+    let access = match FileAccess::for_user(&state, user.id, &share.pool_id.to_string()).await {
+        Ok(access) => access.with_base(&share.path),
+        Err(error) => return problem_response(error),
+    };
+    let fs = ShareFs {
+        access,
+        read_only: share.read_only,
+    };
+    let prefix = format!("/{share_name}");
+    let dav = DavHandler::builder()
+        .filesystem(Box::new(fs))
+        .locksystem(FakeLs::new())
+        .strip_prefix(prefix)
+        .autoindex(true)
+        .hide_symlinks(true)
+        .build_handler();
+    dav.handle(request).await.into_response()
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Basic realm=\"ovoNAS\"")],
+        "需要认证\n",
+    )
+        .into_response()
+}
+
+fn basic_auth(headers: &axum::http::HeaderMap) -> Option<(String, String)> {
+    use base64::Engine as _;
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let encoded = raw
+        .strip_prefix("Basic ")
+        .or_else(|| raw.strip_prefix("basic "))?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()?;
+    let text = String::from_utf8(decoded).ok()?;
+    let (user, password) = text.split_once(':')?;
+    Some((user.to_owned(), password.to_owned()))
+}
+
+async fn authenticate(
+    state: &AppState,
+    username: &str,
+    password: &str,
+) -> Result<users::UserRecord, ()> {
+    let user = users::find_by_username(&state.db, username)
+        .await
+        .map_err(|_| ())?
+        .ok_or(())?;
+    if user.disabled {
+        return Err(());
+    }
+    let secret = SecretString::new(password.to_owned());
+    let hash = user.password_hash.clone();
+    let ok = tokio::task::spawn_blocking(move || {
+        crate::session::password::verify_password(&secret, &hash).unwrap_or(false)
+    })
+    .await
+    .map_err(|_| ())?;
+    if ok { Ok(user) } else { Err(()) }
+}
+
+async fn find_share(state: &AppState, name: &str) -> Result<ShareRecord, StatusCode> {
+    let shares = shares::list(&state.db, Some(ShareProtocol::Webdav))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    shares
+        .into_iter()
+        .find(|share| share.name == name && share.enabled)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn allowed(state: &AppState, share: &ShareRecord, user_id: i64) -> bool {
+    if share.allowed_users.is_empty() && share.allowed_groups.is_empty() {
+        return true;
+    }
+    if share.allowed_users.contains(&user_id) {
+        return true;
+    }
+    if share.allowed_groups.is_empty() {
+        return false;
+    }
+    let groups: Vec<i64> =
+        sqlx::query_scalar("SELECT group_id FROM group_members WHERE user_id = ?1")
+            .bind(user_id)
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default();
+    groups
+        .iter()
+        .any(|group| share.allowed_groups.contains(group))
+}
+
+fn problem_response(error: ApiError) -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+}
+
+fn fs_error(error: &ApiError) -> FsError {
+    match error.problem().code.as_str() {
+        codes::FILE_NOT_FOUND => FsError::NotFound,
+        codes::FORBIDDEN | codes::FILE_IDENTITY_UNMAPPED => FsError::Forbidden,
+        codes::FILE_CONFLICT => FsError::Exists,
+        codes::FILE_PATH_INVALID | codes::VALIDATION => FsError::Forbidden,
+        _ => FsError::GeneralFailure,
+    }
+}
+
+fn rel_path(path: &DavPath) -> Result<String, FsError> {
+    let raw = path.as_pathbuf();
+    let value = raw.to_string_lossy().trim_matches('/').to_owned();
+    if value.split('/').any(|part| part == ".." || part == ".") {
+        return Err(FsError::Forbidden);
+    }
+    Ok(value)
+}
+
+#[derive(Debug, Clone)]
+struct ShareFs {
+    access: FileAccess,
+    read_only: bool,
+}
+
+#[async_trait]
+impl DavFileSystem for ShareFs {
+    fn open<'a>(
+        &'a self,
+        path: &'a DavPath,
+        options: OpenOptions,
+    ) -> FsFuture<'a, Box<dyn DavFile>> {
+        Box::pin(async move {
+            let rel = rel_path(path)?;
+            if options.write || options.create || options.append || options.truncate {
+                if self.read_only {
+                    return Err(FsError::Forbidden);
+                }
+                let overwrite = !options.create_new;
+                let session = self
+                    .access
+                    .open_write(&rel, overwrite)
+                    .await
+                    .map_err(|error| fs_error(&error))?;
+                Ok(Box::new(ShareFile {
+                    access: self.access.clone(),
+                    path: rel,
+                    read: None,
+                    write: Some(session),
+                    pos: 0,
+                    closed: false,
+                }) as Box<dyn DavFile>)
+            } else {
+                let handle = self
+                    .access
+                    .open_read(&rel)
+                    .await
+                    .map_err(|error| fs_error(&error))?;
+                Ok(Box::new(ShareFile {
+                    access: self.access.clone(),
+                    path: rel,
+                    read: Some(handle),
+                    write: None,
+                    pos: 0,
+                    closed: false,
+                }) as Box<dyn DavFile>)
+            }
+        })
+    }
+
+    fn read_dir<'a>(
+        &'a self,
+        path: &'a DavPath,
+        _meta: ReadDirMeta,
+    ) -> FsFuture<'a, FsStream<Box<dyn DavDirEntry>>> {
+        Box::pin(async move {
+            let rel = rel_path(path)?;
+            let listing = self
+                .access
+                .list(&rel)
+                .await
+                .map_err(|error| fs_error(&error))?;
+            let entries: Vec<Box<dyn DavDirEntry>> = listing
+                .entries
+                .into_iter()
+                .map(|entry| Box::new(ShareDirEntry(entry)) as Box<dyn DavDirEntry>)
+                .collect();
+            let stream = futures_util::stream::iter(entries.into_iter().map(Ok));
+            Ok(Box::pin(stream) as FsStream<Box<dyn DavDirEntry>>)
+        })
+    }
+
+    fn metadata<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, Box<dyn DavMetaData>> {
+        Box::pin(async move {
+            let rel = rel_path(path)?;
+            let entry = self
+                .access
+                .stat(&rel)
+                .await
+                .map_err(|error| fs_error(&error))?;
+            Ok(Box::new(ShareMeta(entry)) as Box<dyn DavMetaData>)
+        })
+    }
+
+    fn symlink_metadata<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, Box<dyn DavMetaData>> {
+        self.metadata(path)
+    }
+
+    fn create_dir<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            if self.read_only {
+                return Err(FsError::Forbidden);
+            }
+            let rel = rel_path(path)?;
+            let (parent, name) = split_parent(&rel)?;
+            self.access
+                .mkdir(&parent, &name)
+                .await
+                .map_err(|error| fs_error(&error))?;
+            Ok(())
+        })
+    }
+
+    fn remove_dir<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            if self.read_only {
+                return Err(FsError::Forbidden);
+            }
+            let rel = rel_path(path)?;
+            self.access
+                .trash(&rel)
+                .await
+                .map_err(|error| fs_error(&error))
+        })
+    }
+
+    fn remove_file<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
+        self.remove_dir(path)
+    }
+
+    fn rename<'a>(&'a self, from: &'a DavPath, to: &'a DavPath) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            if self.read_only {
+                return Err(FsError::Forbidden);
+            }
+            let from = rel_path(from)?;
+            let to = rel_path(to)?;
+            self.access
+                .rename(&from, &to, true)
+                .await
+                .map_err(|error| fs_error(&error))?;
+            Ok(())
+        })
+    }
+}
+
+fn split_parent(rel: &str) -> Result<(String, String), FsError> {
+    let (parent, name) = rel
+        .rsplit_once('/')
+        .map_or(("", rel), |(parent, name)| (parent, name));
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(FsError::Forbidden);
+    }
+    Ok((parent.to_owned(), name.to_owned()))
+}
+
+struct ShareFile {
+    access: FileAccess,
+    path: String,
+    read: Option<crate::file_access::ReadHandle>,
+    write: Option<String>,
+    pos: u64,
+    closed: bool,
+}
+
+impl std::fmt::Debug for ShareFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShareFile")
+            .field("path", &self.path)
+            .field("pos", &self.pos)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for ShareFile {
+    fn drop(&mut self) {
+        if let Some(session) = self.write.take() {
+            let access = self.access.clone();
+            tokio::spawn(async move { access.abort_write(&session).await });
+        }
+    }
+}
+
+#[async_trait]
+impl DavFile for ShareFile {
+    fn metadata(&'_ mut self) -> FsFuture<'_, Box<dyn DavMetaData>> {
+        Box::pin(async move {
+            let entry = self
+                .access
+                .stat(&self.path)
+                .await
+                .map_err(|error| fs_error(&error))?;
+            Ok(Box::new(ShareMeta(entry)) as Box<dyn DavMetaData>)
+        })
+    }
+
+    fn write_buf(&'_ mut self, mut buf: Box<dyn Buf + Send>) -> FsFuture<'_, ()> {
+        let bytes = buf.copy_to_bytes(buf.remaining());
+        self.write_bytes(bytes)
+    }
+
+    fn write_bytes(&'_ mut self, buf: bytes::Bytes) -> FsFuture<'_, ()> {
+        Box::pin(async move {
+            if self.closed {
+                return Err(FsError::Forbidden);
+            }
+            let Some(session) = &self.write else {
+                return Err(FsError::Forbidden);
+            };
+            self.access
+                .write_chunk(session, self.pos, &buf)
+                .await
+                .map_err(|error| fs_error(&error))?;
+            self.pos += buf.len() as u64;
+            Ok(())
+        })
+    }
+
+    fn read_bytes(&'_ mut self, count: usize) -> FsFuture<'_, bytes::Bytes> {
+        Box::pin(async move {
+            if self.closed {
+                return Ok(bytes::Bytes::new());
+            }
+            let Some(handle) = &self.read else {
+                return Err(FsError::Forbidden);
+            };
+            if self.pos >= handle.size {
+                return Ok(bytes::Bytes::new());
+            }
+            let len = (handle.size - self.pos).min(count as u64) as u32;
+            let (bytes, _) = self
+                .access
+                .read_chunk(handle, self.pos, len)
+                .await
+                .map_err(|error| fs_error(&error))?;
+            self.pos += bytes.len() as u64;
+            Ok(bytes::Bytes::from(bytes))
+        })
+    }
+
+    fn seek(&'_ mut self, pos: std::io::SeekFrom) -> FsFuture<'_, u64> {
+        Box::pin(async move {
+            self.pos = match pos {
+                std::io::SeekFrom::Start(value) => value,
+                std::io::SeekFrom::Current(delta) => (self.pos as i64 + delta).max(0) as u64,
+                std::io::SeekFrom::End(delta) => {
+                    let size = self.read.as_ref().map_or(0, |handle| handle.size);
+                    (size as i64 + delta).max(0) as u64
+                }
+            };
+            Ok(self.pos)
+        })
+    }
+
+    fn flush(&'_ mut self) -> FsFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(session) = self.write.take() {
+                self.access
+                    .close_write(&session)
+                    .await
+                    .map_err(|error| fs_error(&error))?;
+                self.closed = true;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[derive(Clone)]
+struct ShareMeta(FileEntry);
+
+impl std::fmt::Debug for ShareMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShareMeta")
+            .field("name", &self.0.name)
+            .finish()
+    }
+}
+
+impl DavMetaData for ShareMeta {
+    fn len(&self) -> u64 {
+        self.0.size_bytes
+    }
+
+    fn modified(&self) -> Result<SystemTime, FsError> {
+        let ts = self.0.modified_at.timestamp();
+        Ok(UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64))
+    }
+
+    fn is_dir(&self) -> bool {
+        self.0.kind == "directory"
+    }
+
+    fn is_symlink(&self) -> bool {
+        self.0.kind == "symlink"
+    }
+}
+
+struct ShareDirEntry(FileEntry);
+
+impl std::fmt::Debug for ShareDirEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShareDirEntry")
+            .field("name", &self.0.name)
+            .finish()
+    }
+}
+
+#[async_trait]
+impl DavDirEntry for ShareDirEntry {
+    fn name(&self) -> Vec<u8> {
+        self.0.name.as_bytes().to_vec()
+    }
+
+    fn metadata(&'_ self) -> FsFuture<'_, Box<dyn DavMetaData>> {
+        let entry = self.0.clone();
+        Box::pin(async move { Ok(Box::new(ShareMeta(entry)) as Box<dyn DavMetaData>) })
+    }
+
+    fn is_dir(&'_ self) -> FsFuture<'_, bool> {
+        let is_dir = self.0.kind == "directory";
+        Box::pin(async move { Ok(is_dir) })
+    }
+}
+
+/// 测试用：URL 共享名与路径拆分。
+#[allow(dead_code)]
+fn split_url(path: &str) -> Option<(String, String)> {
+    let mut parts = path.trim_start_matches('/').splitn(2, '/');
+    let share = parts.next()?.to_owned();
+    if share.is_empty() {
+        return None;
+    }
+    Some((share, parts.next().unwrap_or_default().to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_url() {
+        assert_eq!(
+            split_url("/media/movies/a.mkv"),
+            Some(("media".to_owned(), "movies/a.mkv".to_owned()))
+        );
+        assert_eq!(
+            split_url("/media"),
+            Some(("media".to_owned(), String::new()))
+        );
+        assert_eq!(split_url("/"), None);
+    }
+
+    #[test]
+    fn split_parent_rejects_empty_name() {
+        assert!(split_parent("").is_err());
+        assert_eq!(
+            split_parent("a/b").expect("split"),
+            ("a".to_owned(), "b".to_owned())
+        );
+    }
+}

@@ -99,6 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 4.5 Helper 身份映射对账：Helper 重启或映射文件丢失后自动恢复。
     //     Helper 不可达时只告警，Core 仍然可以启动并显示降级状态。
     ovonas_core::identity_sync::reconcile(&state).await;
+    ovonas_core::smb::apply_or_warn(&state, "startup").await;
 
     // 5. 重启恢复：不自动重试任何任务。
     let interrupted = state.tasks.recover_interrupted().await?;
@@ -122,7 +123,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     ovonas_core::app::warn_if_missing_dist(&config.web.dist_dir);
 
-    // 6. 监听并存服务。
+    // 6. 可选的内置共享协议服务（WebDAV / FTP）。都跑在 Core 进程内，
+    //    文件 I/O 仍经 Helper，身份由 Basic/FTP 登录解析为 ovoNAS user_id。
+    if state.config.shares.webdav_enabled {
+        let share_state = state.clone();
+        tokio::spawn(async move { ovonas_core::webdav::run(share_state).await });
+    }
+    if state.config.shares.ftp_enabled {
+        let share_state = state.clone();
+        tokio::spawn(async move { ovonas_core::ftp::run(share_state).await });
+    }
+
+    // 7. 监听并存服务。
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "开始监听");

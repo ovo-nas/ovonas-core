@@ -20,11 +20,16 @@ pub mod audit;
 pub mod clock;
 pub mod db;
 pub mod error;
+pub mod file_access;
+pub mod ftp;
 pub mod identity_sync;
 pub mod session;
 pub mod settings;
+pub mod shares;
+pub mod smb;
 pub mod storage;
 pub mod tasks;
 pub mod users;
+pub mod webdav;
 
 pub use app::{AppState, router};

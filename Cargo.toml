@@ -17,6 +17,12 @@ name = "ovonas-core"
 path = "src/main.rs"
 
 [dependencies]
+dav-server = { version = "0.12", default-features = false }
+libunftp = { version = "0.27", default-features = false, features = ["ring"] }
+unftp-core = "0.1"
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
 ovonas-common = { path = "../ovonas-common" }
 ovonas-rpc = { path = "../ovonas-rpc" }
 ovonas-storage = { path = "../ovonas-storage" }
