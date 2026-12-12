@@ -115,6 +115,7 @@ async fn load_identity(state: &AppState, auth: &AuthUser) -> Result<FileIdentity
     .map_err(ApiError::from)?;
 
     Ok(FileIdentity {
+        user_id: auth.session.user.id,
         uid,
         gid,
         groups: groups

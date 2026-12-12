@@ -24,6 +24,7 @@ use crate::api::dto::{
 };
 use crate::app::AppState;
 use crate::error::ApiError;
+use crate::identity_sync;
 use crate::users::{self, NewUser, UserPatch};
 
 /// 列表分页。
@@ -131,6 +132,9 @@ pub async fn create_user(
     };
 
     let created = users::create(&state.db, new, &state.config.auth.argon2).await?;
+    if let Err(error) = identity_sync::sync_user(&state, &created).await {
+        identity_sync::warn_sync(&created, &error);
+    }
     state
         .audit
         .record_lossy(
@@ -223,6 +227,9 @@ pub async fn update_user(
     };
 
     let updated = users::update(&state.db, id, patch, &state.config.auth.argon2).await?;
+    if let Err(error) = identity_sync::sync_user(&state, &updated).await {
+        identity_sync::warn_sync(&updated, &error);
+    }
 
     state
         .audit
@@ -323,6 +330,9 @@ pub async fn delete_user(
     }
 
     users::delete(&state.db, user.id).await?;
+    if let Err(error) = identity_sync::remove_user(&state, user.id).await {
+        identity_sync::warn_sync(&user, &error);
+    }
     let revoked = state.sessions.revoke_user(user.id).await;
     audit_delete(&state, &auth, &user.username, AuditOutcome::Success, None).await;
 

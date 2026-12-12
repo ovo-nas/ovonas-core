@@ -113,6 +113,7 @@ pub(crate) fn rpc_result_kind(result: &ovonas_common::rpc::RpcResult) -> &'stati
         RpcResult::Dependencies(_) => "dependencies",
         RpcResult::StorageDevices(_) => "storage_devices",
         RpcResult::StorageOperation(_) => "storage_operation",
+        RpcResult::Identity(_) => "identity",
         RpcResult::File(_) => "file",
         RpcResult::Denied(_) => "denied",
     }

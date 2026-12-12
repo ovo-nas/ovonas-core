@@ -96,6 +96,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => tracing::error!(%error, "初始管理员创建失败"),
     }
 
+    // 4.5 Helper 身份映射对账：Helper 重启或映射文件丢失后自动恢复。
+    //     Helper 不可达时只告警，Core 仍然可以启动并显示降级状态。
+    ovonas_core::identity_sync::reconcile(&state).await;
+
     // 5. 重启恢复：不自动重试任何任务。
     let interrupted = state.tasks.recover_interrupted().await?;
     if interrupted > 0 {

@@ -211,7 +211,8 @@ pub fn status_for_code(code: &str) -> StatusCode {
         codes::STORAGE_UNSUPPORTED
         | codes::STORAGE_PLAN_BLOCKED
         | codes::STORAGE_COMMAND_REJECTED
-        | codes::STORAGE_COMMAND_FAILED => StatusCode::BAD_REQUEST,
+        | codes::STORAGE_COMMAND_FAILED
+        | codes::STORAGE_MOUNT_OUTSIDE_ROOT => StatusCode::BAD_REQUEST,
         codes::STORAGE_DEVICE_PROTECTED => StatusCode::FORBIDDEN,
         codes::UNAVAILABLE => StatusCode::SERVICE_UNAVAILABLE,
         codes::TIMEOUT => StatusCode::GATEWAY_TIMEOUT,
