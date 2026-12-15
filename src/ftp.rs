@@ -39,7 +39,7 @@ pub async fn run(state: AppState) {
         state: provider_state,
     });
     let authenticator = Arc::new(FtpAuth { state: auth_state });
-    let builder: libunftp::ServerBuilder<ShareBackend, FtpUser> =
+    let mut builder: libunftp::ServerBuilder<ShareBackend, FtpUser> =
         libunftp::ServerBuilder::with_user_detail_provider(
             Box::new(move || ShareBackend {
                 state: backend_state.clone(),
@@ -50,6 +50,37 @@ pub async fn run(state: AppState) {
         .passive_ports(50000..=50100)
         .greeting("ovoNAS FTP ready");
 
+    // 可选 FTPS：配置 `[server.tls] enabled=true` 且提供证书/私钥时启用，
+    // 并强制控制通道与数据通道都使用 TLS（拒绝明文降级）。
+    let mut ftps = false;
+    if state.config.server.tls.enabled {
+        match (
+            state.config.server.tls.certificate.as_ref(),
+            state.config.server.tls.private_key.as_ref(),
+        ) {
+            (Some(cert), Some(key)) => {
+                if !cert.is_file() || !key.is_file() {
+                    tracing::error!(
+                        cert = %cert.display(),
+                        key = %key.display(),
+                        "FTP TLS 已启用但证书/私钥文件不存在，拒绝以明文启动 FTP"
+                    );
+                    return;
+                }
+                builder = builder
+                    .ftps(cert.clone(), key.clone())
+                    .ftps_required(true, true);
+                ftps = true;
+            }
+            _ => {
+                tracing::error!(
+                    "FTP TLS 已启用但未配置 server.tls.certificate / private_key，拒绝以明文启动 FTP"
+                );
+                return;
+            }
+        }
+    }
+
     let server = match builder.build() {
         Ok(server) => server,
         Err(error) => {
@@ -57,7 +88,7 @@ pub async fn run(state: AppState) {
             return;
         }
     };
-    tracing::info!(bind, "FTP 服务已启动");
+    tracing::info!(bind, ftps, "FTP 服务已启动");
     if let Err(error) = server.listen(bind).await {
         tracing::error!(%error, "FTP 服务退出");
     }
