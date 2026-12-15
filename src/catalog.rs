@@ -132,34 +132,73 @@ fn scan_dir(root: &Path, depth: usize, out: &mut Vec<LoadedApp>) {
         return;
     };
     for entry in entries.flatten() {
+        // 不跟随符号链接目录：catalog 可能是管理员从社区仓库检出的不可信内容。
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             let manifest_path = path.join("app.yaml");
-            if manifest_path.is_file() {
+            let manifest_is_file = std::fs::symlink_metadata(&manifest_path)
+                .map(|meta| meta.file_type().is_file())
+                .unwrap_or(false);
+            if manifest_is_file {
                 if let Ok(text) = std::fs::read_to_string(&manifest_path)
                     && let Ok(manifest) = serde_yaml::from_str::<Manifest>(&text)
                     && manifest.schema_version == 1
                     && safe_id(&manifest.id)
-                {
-                    let compose_name = manifest
+                    && let Some(compose_name) = manifest
                         .deployment
                         .as_ref()
                         .and_then(|deployment| deployment.compose.as_deref())
-                        .unwrap_or("compose.yaml");
-                    let compose_path = path.join(compose_name);
-                    if compose_path.starts_with(&path) {
-                        out.push(LoadedApp {
-                            dir: path.clone(),
-                            manifest,
-                            compose_path,
-                        });
-                    }
+                        .or(Some("compose.yaml"))
+                    && let Some(compose_path) = safe_join(&path, compose_name)
+                {
+                    out.push(LoadedApp {
+                        dir: path.clone(),
+                        manifest,
+                        compose_path,
+                    });
                 }
             } else {
                 scan_dir(&path, depth + 1, out);
             }
         }
     }
+}
+
+/// 只允许单个普通文件名，拒绝 `../`、绝对路径与子目录。
+fn safe_join(base: &Path, name: &str) -> Option<PathBuf> {
+    let path = Path::new(name);
+    if name.is_empty() || name == "." || name == ".." || path.is_absolute() {
+        return None;
+    }
+    let mut components = path.components();
+    let first = components.next()?;
+    if components.next().is_some() {
+        return None;
+    }
+    match first {
+        std::path::Component::Normal(_) => Some(base.join(first)),
+        _ => None,
+    }
+}
+
+/// 读取 app 目录下的文件，并确保 canonical 路径仍在 app 目录内（防符号链接逃逸）。
+fn read_under(base: &Path, name: &str) -> Option<String> {
+    let name = Path::new(name);
+    if name.is_absolute() || name.components().count() != 1 {
+        return None;
+    }
+    let base = std::fs::canonicalize(base).ok()?;
+    let target = std::fs::canonicalize(base.join(name)).ok()?;
+    if !target.starts_with(&base) {
+        return None;
+    }
+    std::fs::read_to_string(target).ok()
 }
 
 fn load_all(catalog_dir: &Path) -> Vec<LoadedApp> {
@@ -215,8 +254,12 @@ pub fn get(state: &AppState, id: &str) -> Result<AppDetail, ApiError> {
                 state.config.apps.catalog_dir.display()
             ))
         })?;
-    let compose = std::fs::read_to_string(&loaded.compose_path).ok();
-    let readme = std::fs::read_to_string(loaded.dir.join("README.md")).ok();
+    let compose = loaded
+        .compose_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| read_under(&loaded.dir, name));
+    let readme = read_under(&loaded.dir, "README.md");
     let risks = compose.as_deref().map(scan_risks).unwrap_or_default();
     Ok(AppDetail {
         app: to_view(&loaded),
@@ -262,6 +305,18 @@ mod tests {
         let text = "services:\n  app:\n    privileged: true\n    network_mode: host\n";
         let risks = scan_risks(text);
         assert_eq!(risks.len(), 2);
+    }
+
+    #[test]
+    fn safe_join_rejects_traversal() {
+        let base = Path::new("/catalog/app");
+        assert_eq!(
+            safe_join(base, "compose.yaml"),
+            Some(PathBuf::from("/catalog/app/compose.yaml"))
+        );
+        assert!(safe_join(base, "../../etc/passwd").is_none());
+        assert!(safe_join(base, "/etc/passwd").is_none());
+        assert!(safe_join(base, "sub/compose.yaml").is_none());
     }
 
     #[test]

@@ -30,6 +30,9 @@ pub struct FailureOutcome {
 }
 
 /// 登录限速器。
+/// 内存中最多保留的失败用户名条目；防止随机用户名造成无界内存增长。
+const MAX_ENTRIES: usize = 2048;
+
 #[derive(Debug)]
 pub struct LoginThrottle {
     inner: Mutex<HashMap<String, Attempts>>,
@@ -75,7 +78,16 @@ impl LoginThrottle {
     pub fn record_failure(&self, username: &str) -> FailureOutcome {
         let now = self.clock.now();
         let mut inner = self.lock();
-        let attempts = inner.entry(normalize(username)).or_default();
+        let key = normalize(username);
+        if !inner.contains_key(&key) && inner.len() >= MAX_ENTRIES {
+            inner.retain(|_, attempts| attempts.locked_until.is_some_and(|until| until > now));
+            if inner.len() >= MAX_ENTRIES
+                && let Some(evict) = inner.keys().next().cloned()
+            {
+                inner.remove(&evict);
+            }
+        }
+        let attempts = inner.entry(key).or_default();
 
         if attempts.locked_until.is_some_and(|until| now >= until) {
             attempts.failures = 0;

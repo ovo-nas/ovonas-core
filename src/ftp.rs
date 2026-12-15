@@ -89,11 +89,25 @@ impl Authenticator for FtpAuth {
         username: &str,
         creds: &Credentials,
     ) -> Result<Principal, AuthenticationError> {
+        if self.state.throttle.check(username).is_err() {
+            return Err(AuthenticationError::BadUser);
+        }
         let user = users::find_by_username(&self.state.db, username)
             .await
-            .map_err(|_| AuthenticationError::BadUser)?
-            .ok_or(AuthenticationError::BadUser)?;
+            .map_err(|_| AuthenticationError::BadUser)?;
+        let Some(user) = user else {
+            if let Some(password) = creds.password.clone() {
+                let secret = ovonas_common::secret::SecretString::new(password);
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::session::password::dummy_verify(&secret)
+                })
+                .await;
+            }
+            self.state.throttle.record_failure(username);
+            return Err(AuthenticationError::BadUser);
+        };
         if user.disabled {
+            self.state.throttle.record_failure(username);
             return Err(AuthenticationError::BadUser);
         }
         let password = creds
@@ -108,10 +122,12 @@ impl Authenticator for FtpAuth {
         .await
         .map_err(|_| AuthenticationError::BadPassword)?;
         if ok {
+            self.state.throttle.record_success(username);
             Ok(Principal {
                 username: username.to_owned(),
             })
         } else {
+            self.state.throttle.record_failure(username);
             Err(AuthenticationError::BadPassword)
         }
     }
@@ -325,8 +341,12 @@ impl StorageBackend<FtpUser> for ShareBackend {
         user: &FtpUser,
         mut input: R,
         path: P,
-        _start_pos: u64,
+        start_pos: u64,
     ) -> Result<u64, FtpError> {
+        if start_pos != 0 {
+            // v1 不实现 REST 续传；明确拒绝，避免把续传误当成从头覆盖。
+            return Err(FtpError::from(ErrorKind::CommandNotImplemented));
+        }
         let target = resolve(&self.state, user, path.as_ref()).await?;
         if target.read_only || target.rel.is_empty() {
             return Err(FtpError::from(ErrorKind::PermissionDenied));

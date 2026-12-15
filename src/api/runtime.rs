@@ -62,7 +62,8 @@ pub async fn list_containers(
 /// `POST /api/v1/runtime/install`
 ///
 /// P4 的安装需要按发行版调用包管理器，当前版本明确拒绝，避免 Core 偷偷接管宿主机。
-pub async fn install_runtime() -> Result<StatusCode, ApiError> {
+pub async fn install_runtime(auth: AuthUser) -> Result<StatusCode, ApiError> {
+    auth.require(Permission::AppManage)?;
     Err(ApiError::from_problem(
         Problem::new(
             codes::RUNTIME_UNSUPPORTED,

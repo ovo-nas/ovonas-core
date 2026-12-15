@@ -125,11 +125,24 @@ async fn authenticate(
     username: &str,
     password: &str,
 ) -> Result<users::UserRecord, ()> {
+    // WebDAV Basic Auth 同样走登录限流与同等代价的 Argon2 校验，避免暴力破解与
+    // 时间侧信道；解锁由 Core 的 Clock 控制。
+    if state.throttle.check(username).is_err() {
+        return Err(());
+    }
     let user = users::find_by_username(&state.db, username)
         .await
-        .map_err(|_| ())?
-        .ok_or(())?;
+        .map_err(|_| ())?;
+    let Some(user) = user else {
+        let secret = SecretString::new(password.to_owned());
+        let _ =
+            tokio::task::spawn_blocking(move || crate::session::password::dummy_verify(&secret))
+                .await;
+        state.throttle.record_failure(username);
+        return Err(());
+    };
     if user.disabled {
+        state.throttle.record_failure(username);
         return Err(());
     }
     let secret = SecretString::new(password.to_owned());
@@ -139,7 +152,13 @@ async fn authenticate(
     })
     .await
     .map_err(|_| ())?;
-    if ok { Ok(user) } else { Err(()) }
+    if ok {
+        state.throttle.record_success(username);
+        Ok(user)
+    } else {
+        state.throttle.record_failure(username);
+        Err(())
+    }
 }
 
 async fn find_share(state: &AppState, name: &str) -> Result<ShareRecord, StatusCode> {

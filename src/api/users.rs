@@ -224,6 +224,9 @@ pub async fn update_user(
     let id = parse_user_id(&id)?;
     let role = payload.role.as_deref().map(parse_role).transpose()?;
     let smb_password = payload.password.clone();
+    let password_changed = payload.password.is_some();
+    let role_changed = payload.role.is_some();
+    let disabled_changed = payload.disabled == Some(true);
     let patch = UserPatch {
         display_name: payload.display_name,
         role,
@@ -236,6 +239,14 @@ pub async fn update_user(
     let updated = users::update(&state.db, id, patch, &state.config.auth.argon2).await?;
     if let Err(error) = identity_sync::sync_user(&state, &updated).await {
         identity_sync::warn_sync(&updated, &error);
+    }
+    if password_changed || role_changed || disabled_changed {
+        let revoked = state.sessions.revoke_user(updated.id).await;
+        tracing::info!(
+            user_id = updated.id,
+            revoked,
+            "用户安全属性变更，已吊销旧会话"
+        );
     }
     if state.config.shares.smb_enabled
         && let Some(password) = smb_password

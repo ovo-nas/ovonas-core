@@ -100,11 +100,15 @@ impl AuditLog {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                // O_NOFOLLOW：拒绝符号链接，避免被替换到任意文件。
+                options.mode(0o660).custom_flags(0o400000);
+            }
+            match options.open(path) {
                 Ok(handle) => *guard = Some(handle),
                 Err(error) => {
                     tracing::error!(path = %path.display(), error = %error, "审计日志文件不可写");
@@ -114,7 +118,12 @@ impl AuditLog {
         }
 
         if let Some(handle) = guard.as_mut() {
-            if let Err(error) = writeln!(handle, "{line}").and_then(|()| handle.flush()) {
+            let mut record = line;
+            record.push('\n');
+            if let Err(error) = handle
+                .write_all(record.as_bytes())
+                .and_then(|()| handle.flush())
+            {
                 tracing::error!(path = %path.display(), error = %error, "审计日志文件写入失败");
                 *guard = None;
             }

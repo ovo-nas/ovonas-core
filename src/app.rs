@@ -157,6 +157,8 @@ fn dev_cors(origins: &[String]) -> Option<CorsLayer> {
                 header::CONTENT_TYPE,
                 header::ACCEPT,
                 HeaderName::from_static(cookie::CSRF_HEADER),
+                HeaderName::from_static("x-ovonas-ticket"),
+                HeaderName::from_static("x-ovonas-digest"),
             ]),
     )
 }
