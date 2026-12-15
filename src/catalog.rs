@@ -1,0 +1,274 @@
+//! 本地 Compose Catalog（§8 的 v1 落点）。
+//!
+//! Catalog 是一个目录树，每个应用目录包含 `app.yaml` + `compose.yaml` + `README.md`。
+//! v1 只读取本地目录（由管理员把官方/社区仓库检出或复制到这里）；Git 拉取、
+//! 多仓库优先级与 GPG 验签留到后续版本。
+//!
+//! 解析失败的应用**只跳过自己**，不影响其它应用（ADR-0014）。
+
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::app::AppState;
+use crate::error::ApiError;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppMetadata {
+    #[serde(default)]
+    pub website: Option<String>,
+    #[serde(default)]
+    pub documentation: Option<String>,
+    #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppRequirements {
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub architecture: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppMaintainer {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Deployment {
+    #[serde(default)]
+    compose: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Manifest {
+    #[serde(default)]
+    schema_version: u32,
+    id: String,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
+    metadata: Option<AppMetadata>,
+    #[serde(default)]
+    requirements: Option<AppRequirements>,
+    #[serde(default)]
+    maintainer: Option<AppMaintainer>,
+    #[serde(default)]
+    deployment: Option<Deployment>,
+    #[serde(default)]
+    repository: Option<String>,
+    #[serde(default)]
+    commit: Option<String>,
+}
+
+/// Catalog 条目（与 Web `CatalogApp` 对齐）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogApp {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub version: Option<String>,
+    pub category: Option<String>,
+    pub icon: Option<String>,
+    pub metadata: Option<AppMetadata>,
+    pub requirements: Option<AppRequirements>,
+    pub maintainer: Option<AppMaintainer>,
+    pub installed: bool,
+    pub installed_version: Option<String>,
+    pub status: Option<String>,
+    pub repository: Option<String>,
+    pub commit: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+/// 应用详情（含 compose / readme / 风险）。
+#[derive(Debug, Clone, Serialize)]
+pub struct AppDetail {
+    #[serde(flatten)]
+    pub app: CatalogApp,
+    pub compose: Option<String>,
+    pub readme: Option<String>,
+    #[serde(default)]
+    pub env: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub risks: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct LoadedApp {
+    dir: PathBuf,
+    manifest: Manifest,
+    compose_path: PathBuf,
+}
+
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.chars().all(|ch| {
+            ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '-' | '_' | '.')
+        })
+}
+
+fn scan_dir(root: &Path, depth: usize, out: &mut Vec<LoadedApp>) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let manifest_path = path.join("app.yaml");
+            if manifest_path.is_file() {
+                if let Ok(text) = std::fs::read_to_string(&manifest_path)
+                    && let Ok(manifest) = serde_yaml::from_str::<Manifest>(&text)
+                    && manifest.schema_version == 1
+                    && safe_id(&manifest.id)
+                {
+                    let compose_name = manifest
+                        .deployment
+                        .as_ref()
+                        .and_then(|deployment| deployment.compose.as_deref())
+                        .unwrap_or("compose.yaml");
+                    let compose_path = path.join(compose_name);
+                    if compose_path.starts_with(&path) {
+                        out.push(LoadedApp {
+                            dir: path.clone(),
+                            manifest,
+                            compose_path,
+                        });
+                    }
+                }
+            } else {
+                scan_dir(&path, depth + 1, out);
+            }
+        }
+    }
+}
+
+fn load_all(catalog_dir: &Path) -> Vec<LoadedApp> {
+    let mut apps = Vec::new();
+    scan_dir(catalog_dir, 0, &mut apps);
+    apps.sort_by(|left, right| left.manifest.id.cmp(&right.manifest.id));
+    apps.dedup_by(|left, right| left.manifest.id == right.manifest.id);
+    apps
+}
+
+fn to_view(loaded: &LoadedApp) -> CatalogApp {
+    let manifest = &loaded.manifest;
+    let updated_at = std::fs::metadata(loaded.dir.join("app.yaml"))
+        .and_then(|meta| meta.modified())
+        .ok()
+        .map(|time| DateTime::<Utc>::from(time).to_rfc3339());
+    CatalogApp {
+        id: manifest.id.clone(),
+        name: manifest.name.clone(),
+        description: manifest.description.clone(),
+        version: manifest.version.clone(),
+        category: manifest.category.clone(),
+        icon: manifest.icon.clone(),
+        metadata: manifest.metadata.clone(),
+        requirements: manifest.requirements.clone(),
+        maintainer: manifest.maintainer.clone(),
+        installed: false,
+        installed_version: None,
+        status: None,
+        repository: manifest.repository.clone(),
+        commit: manifest.commit.clone(),
+        updated_at,
+    }
+}
+
+/// 列出 Catalog 中所有合法应用。
+#[must_use]
+pub fn list(state: &AppState) -> Vec<CatalogApp> {
+    load_all(&state.config.apps.catalog_dir)
+        .iter()
+        .map(to_view)
+        .collect()
+}
+
+/// 读取单个应用详情。
+pub fn get(state: &AppState, id: &str) -> Result<AppDetail, ApiError> {
+    let loaded = load_all(&state.config.apps.catalog_dir)
+        .into_iter()
+        .find(|app| app.manifest.id == id)
+        .ok_or_else(|| {
+            ApiError::not_found(format!(
+                "应用目录中没有 {id}（目录 {}）",
+                state.config.apps.catalog_dir.display()
+            ))
+        })?;
+    let compose = std::fs::read_to_string(&loaded.compose_path).ok();
+    let readme = std::fs::read_to_string(loaded.dir.join("README.md")).ok();
+    let risks = compose.as_deref().map(scan_risks).unwrap_or_default();
+    Ok(AppDetail {
+        app: to_view(&loaded),
+        compose,
+        readme,
+        env: None,
+        risks,
+    })
+}
+
+/// 简单的 Compose 风险扫描；只做提示，不替代最终人工确认。
+#[must_use]
+pub fn scan_risks(compose: &str) -> Vec<String> {
+    let lower = compose.to_ascii_lowercase();
+    let mut risks = Vec::new();
+    if lower.contains("privileged: true") || lower.contains("privileged:true") {
+        risks.push("privileged：容器拥有完整 root 权限".to_owned());
+    }
+    if lower.contains("network_mode: host") || lower.contains("network_mode:host") {
+        risks.push("network_mode: host：共享宿主机网络命名空间".to_owned());
+    }
+    if lower.contains("pid: host") || lower.contains("pid:host") {
+        risks.push("pid: host：可见并操作宿主机进程".to_owned());
+    }
+    if lower.contains("cap_add") {
+        risks.push("cap_add：追加了 Linux capabilities".to_owned());
+    }
+    if lower.contains("docker.sock") {
+        risks.push("挂载 docker.sock：等效于宿主机 root".to_owned());
+    }
+    if lower.contains("/proc") || lower.contains("/sys") || lower.contains("devices:") {
+        risks.push("挂载了敏感宿主机路径/设备".to_owned());
+    }
+    risks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_risky_compose() {
+        let text = "services:\n  app:\n    privileged: true\n    network_mode: host\n";
+        let risks = scan_risks(text);
+        assert_eq!(risks.len(), 2);
+    }
+
+    #[test]
+    fn validates_ids() {
+        assert!(safe_id("jellyfin"));
+        assert!(safe_id("my-app_1"));
+        assert!(!safe_id("../etc"));
+        assert!(!safe_id("Upper"));
+    }
+}

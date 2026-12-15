@@ -6,7 +6,8 @@
 use std::path::Path;
 
 use ovonas_common::rpc::{
-    Request, RpcRequest, RpcResult, SmbApplyParams, SmbApplyResult, SmbShareSpec,
+    Request, RpcRequest, RpcResult, SmbApplyParams, SmbApplyResult, SmbSetPasswordParams,
+    SmbShareSpec,
 };
 use sqlx::Row;
 
@@ -89,6 +90,28 @@ pub async fn apply(state: &AppState) -> Result<SmbApplyResult, ApiError> {
         Ok(RpcResult::Smb(result)) => Ok(result),
         Ok(other) => Err(ApiError::internal(format!(
             "Helper 返回了非 SMB 结果：{other:?}"
+        ))),
+        Err(ovonas_rpc::ClientError::Denied(problem)) => Err(ApiError::from_problem(problem)),
+        Err(error) => Err(ApiError::unavailable(error.to_string())),
+    }
+}
+
+/// 为用户设置 Samba 密码（best-effort；只在 smb_enabled 时由用户 API 调用）。
+pub async fn set_password(
+    state: &AppState,
+    user_id: i64,
+    password: ovonas_common::secret::SecretString,
+) -> Result<(), ApiError> {
+    match state
+        .helper
+        .call(&Request::new(RpcRequest::SmbSetPassword(
+            SmbSetPasswordParams { user_id, password },
+        )))
+        .await
+    {
+        Ok(RpcResult::SmbPassword(_)) => Ok(()),
+        Ok(other) => Err(ApiError::internal(format!(
+            "Helper 返回了非 SMB 密码结果：{other:?}"
         ))),
         Err(ovonas_rpc::ClientError::Denied(problem)) => Err(ApiError::from_problem(problem)),
         Err(error) => Err(ApiError::unavailable(error.to_string())),

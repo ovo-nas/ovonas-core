@@ -118,6 +118,7 @@ pub async fn create_user(
         None => Role::User,
     };
 
+    let smb_password = payload.password.clone();
     let new = NewUser {
         username: payload.username.trim().to_owned(),
         display_name: payload
@@ -134,6 +135,11 @@ pub async fn create_user(
     let created = users::create(&state.db, new, &state.config.auth.argon2).await?;
     if let Err(error) = identity_sync::sync_user(&state, &created).await {
         identity_sync::warn_sync(&created, &error);
+    }
+    if state.config.shares.smb_enabled
+        && let Err(error) = crate::smb::set_password(&state, created.id, smb_password).await
+    {
+        tracing::warn!(user_id = created.id, %error, "同步 Samba 密码失败");
     }
     state
         .audit
@@ -217,6 +223,7 @@ pub async fn update_user(
 
     let id = parse_user_id(&id)?;
     let role = payload.role.as_deref().map(parse_role).transpose()?;
+    let smb_password = payload.password.clone();
     let patch = UserPatch {
         display_name: payload.display_name,
         role,
@@ -229,6 +236,12 @@ pub async fn update_user(
     let updated = users::update(&state.db, id, patch, &state.config.auth.argon2).await?;
     if let Err(error) = identity_sync::sync_user(&state, &updated).await {
         identity_sync::warn_sync(&updated, &error);
+    }
+    if state.config.shares.smb_enabled
+        && let Some(password) = smb_password
+        && let Err(error) = crate::smb::set_password(&state, updated.id, password).await
+    {
+        tracing::warn!(user_id = updated.id, %error, "同步 Samba 密码失败");
     }
 
     state

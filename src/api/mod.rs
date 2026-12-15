@@ -5,6 +5,7 @@
 //! * 只有 `/health` 与 `/openapi.json` 允许匿名访问；
 //! * 未知路径返回 problem+json 而不是 axum 默认的空 404。
 
+pub mod apps;
 pub mod audit;
 pub mod auth;
 pub mod dto;
@@ -12,6 +13,7 @@ pub mod files;
 pub mod groups;
 pub mod health;
 pub mod openapi;
+pub mod runtime;
 pub mod settings;
 pub mod shares;
 pub mod storage;
@@ -35,6 +37,12 @@ pub fn router() -> Router<AppState> {
         .route("/auth/logout", post(auth::logout))
         .route("/auth/session", get(auth::session))
         .route("/auth/reauth", post(auth::reauth))
+        .route("/apps", get(apps::list_apps))
+        .route("/apps/{id}", get(apps::get_app))
+        .route("/apps/{id}/install", post(apps::install_app))
+        .route("/runtime", get(runtime::get_runtime))
+        .route("/runtime/containers", get(runtime::list_containers))
+        .route("/runtime/install", post(runtime::install_runtime))
         .route("/system/info", get(system::system_info))
         .route("/system/metrics", get(system::metrics))
         .route("/network", get(system::network))
@@ -126,6 +134,9 @@ pub(crate) fn rpc_result_kind(result: &ovonas_common::rpc::RpcResult) -> &'stati
         RpcResult::StorageOperation(_) => "storage_operation",
         RpcResult::Identity(_) => "identity",
         RpcResult::Smb(_) => "smb",
+        RpcResult::SmbPassword(_) => "smb_password",
+        RpcResult::RuntimeStatus(_) => "runtime_status",
+        RpcResult::RuntimeContainers(_) => "runtime_containers",
         RpcResult::File(_) => "file",
         RpcResult::Denied(_) => "denied",
     }
