@@ -21,6 +21,7 @@ use dav_server::fs::{
     DavDirEntry, DavFile, DavFileSystem, DavMetaData, FsError, FsFuture, FsStream, OpenOptions,
     ReadDirMeta,
 };
+use ovonas_common::audit::{Actor, AuditEvent, AuditOutcome, AuditSource};
 use ovonas_common::error::codes;
 use ovonas_common::rpc::FileEntry;
 use ovonas_common::secret::SecretString;
@@ -120,6 +121,22 @@ fn basic_auth(headers: &axum::http::HeaderMap) -> Option<(String, String)> {
     Some((user.to_owned(), password.to_owned()))
 }
 
+async fn audit_auth(state: &AppState, username: &str, outcome: AuditOutcome) {
+    state
+        .audit
+        .record_lossy(
+            &AuditEvent::new(
+                AuditSource::Core,
+                Actor::user(username, None),
+                "auth.webdav.login",
+            )
+            .with_target(username)
+            .with_outcome(outcome)
+            .with_detail(serde_json::json!({ "protocol": "webdav" })),
+        )
+        .await;
+}
+
 async fn authenticate(
     state: &AppState,
     username: &str,
@@ -128,21 +145,28 @@ async fn authenticate(
     // WebDAV Basic Auth 同样走登录限流与同等代价的 Argon2 校验，避免暴力破解与
     // 时间侧信道；解锁由 Core 的 Clock 控制。
     if state.throttle.check(username).is_err() {
+        audit_auth(state, username, AuditOutcome::Denied).await;
         return Err(());
     }
-    let user = users::find_by_username(&state.db, username)
-        .await
-        .map_err(|_| ())?;
+    let user = match users::find_by_username(&state.db, username).await {
+        Ok(user) => user,
+        Err(_) => {
+            audit_auth(state, username, AuditOutcome::Failure).await;
+            return Err(());
+        }
+    };
     let Some(user) = user else {
         let secret = SecretString::new(password.to_owned());
         let _ =
             tokio::task::spawn_blocking(move || crate::session::password::dummy_verify(&secret))
                 .await;
         state.throttle.record_failure(username);
+        audit_auth(state, username, AuditOutcome::Failure).await;
         return Err(());
     };
     if user.disabled {
         state.throttle.record_failure(username);
+        audit_auth(state, username, AuditOutcome::Denied).await;
         return Err(());
     }
     let secret = SecretString::new(password.to_owned());
@@ -154,9 +178,11 @@ async fn authenticate(
     .map_err(|_| ())?;
     if ok {
         state.throttle.record_success(username);
+        audit_auth(state, username, AuditOutcome::Success).await;
         Ok(user)
     } else {
         state.throttle.record_failure(username);
+        audit_auth(state, username, AuditOutcome::Failure).await;
         Err(())
     }
 }

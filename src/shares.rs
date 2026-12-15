@@ -172,6 +172,10 @@ pub fn validate_name(name: &str) -> Result<String, ApiError> {
 /// 共享路径：相对池根，不能包含 `..`、绝对路径或 NUL。
 pub fn validate_path(path: &str) -> Result<String, ApiError> {
     let path = path.trim().trim_matches('/');
+    // 空字符串表示共享整个池根，是合法值。
+    if path.is_empty() {
+        return Ok(String::new());
+    }
     if path.contains('\0') || path.starts_with('/') {
         return Err(ApiError::validation("共享路径不合法", path));
     }
@@ -193,6 +197,12 @@ pub fn validate_nfs_clients(clients: &str) -> Result<String, ApiError> {
     if clients.is_empty() {
         return Err(ApiError::validation(
             "NFS 客户端列表不能为空",
+            "nfs_clients",
+        ));
+    }
+    if clients.chars().any(char::is_control) {
+        return Err(ApiError::validation(
+            "NFS 客户端列表不能包含控制字符",
             "nfs_clients",
         ));
     }
@@ -420,5 +430,31 @@ mod tests {
             ShareProtocol::parse("nfs").expect("nfs"),
             ShareProtocol::Nfs
         );
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn path_allows_pool_root_and_relative_children() {
+        assert_eq!(validate_path("").expect("root"), "");
+        assert_eq!(validate_path("/").expect("root slash"), "");
+        assert_eq!(
+            validate_path(" media/movies ").expect("relative"),
+            "media/movies"
+        );
+        assert!(validate_path("../etc").is_err());
+        assert!(validate_path("a//b").is_err());
+        assert!(validate_path("a/./b").is_err());
+    }
+
+    #[test]
+    fn nfs_clients_rejects_option_injection() {
+        assert!(validate_nfs_clients("192.168.1.0/24").is_ok());
+        assert!(validate_nfs_clients("*").is_ok());
+        assert!(validate_nfs_clients("10.0.0.0/8(rw)").is_err());
+        assert!(validate_nfs_clients("host\nno_root_squash").is_err());
     }
 }

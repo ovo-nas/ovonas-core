@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use ovonas_common::audit::{AuditEvent, AuditOutcome, AuditSource};
 use ovonas_common::auth::Permission;
 use ovonas_common::error::{Problem, codes};
+use ovonas_common::rpc::{ConfigPatchParams, Request, RpcRequest, RpcResult};
 use serde_json::Value;
 
 use crate::api::auth::AuthUser;
@@ -69,7 +70,29 @@ pub async fn update_settings(
         ));
     };
 
-    let view = crate::settings::apply(&config_path, &state.config, &patch)?;
+    // 生产环境 Core 的 systemd 沙箱对 /etc 只读：写回由 Helper 以 root 执行并
+    // 重新校验白名单。测试/开发没有 Helper 时回退到本地等价实现（同一套校验）。
+    let view = match state
+        .helper
+        .call(&Request::new(RpcRequest::ConfigPatch(ConfigPatchParams {
+            patch: patch.clone(),
+        })))
+        .await
+    {
+        Ok(RpcResult::Config(result)) => {
+            crate::settings::view(&result.config, result.restart_required)
+        }
+        Ok(RpcResult::Denied(problem)) => return Err(ApiError::from_problem(problem)),
+        Ok(other) => {
+            return Err(ApiError::internal(format!(
+                "Helper 返回了非配置结果：{other:?}"
+            )));
+        }
+        Err(ovonas_rpc::ClientError::Denied(problem)) => {
+            return Err(ApiError::from_problem(problem));
+        }
+        Err(_) => crate::settings::apply(&config_path, &state.config, &patch)?,
+    };
 
     state
         .audit

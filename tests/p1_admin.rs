@@ -521,3 +521,67 @@ async fn system_read_endpoints_require_authentication_and_helper() {
         assert_eq!(response.code(), codes::UNAVAILABLE);
     }
 }
+
+#[tokio::test]
+async fn setup_bootstrap_only_when_no_users_exist() {
+    let app = TestApp::new().await;
+
+    // 已有测试账号时，公开状态接口应返回不需要初始化。
+    let status = app.get("/api/v1/setup/status").await;
+    assert_eq!(status.status, StatusCode::OK);
+    assert_eq!(status.body["needs_setup"], false);
+
+    // 清空用户后模拟全新安装。
+    sqlx::query("DELETE FROM users")
+        .execute(&app.state.db)
+        .await
+        .expect("清空用户");
+    let status = app.get("/api/v1/setup/status").await;
+    assert_eq!(status.status, StatusCode::OK);
+    assert_eq!(status.body["needs_setup"], true);
+
+    let created = app
+        .post_json(
+            "/api/v1/setup/admin",
+            json!({
+                "username": "admin",
+                "password": "setup-password",
+                "host_uid": 1000,
+                "host_gid": 1000,
+            }),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.raw_body);
+    assert_eq!(created.body["user"]["username"], "admin");
+    assert_eq!(created.body["user"]["role"], "administrator");
+    assert!(created.set_cookie().is_some(), "首次创建应直接建立会话");
+    assert!(!created.raw_body.contains("setup-password"));
+
+    // 已初始化后再次调用必须拒绝，不能追加管理员。
+    let again = app
+        .post_json(
+            "/api/v1/setup/admin",
+            json!({ "username": "attacker", "password": "attacker-password" }),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.raw_body);
+    assert_eq!(again.code(), codes::CONFLICT);
+
+    let status = app.get("/api/v1/setup/status").await;
+    assert_eq!(status.body["needs_setup"], false);
+
+    // 创建的管理员可以正常登录。
+    let login = app
+        .post_json(
+            "/api/v1/auth/login",
+            json!({ "username": "admin", "password": "setup-password" }),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.raw_body);
+}

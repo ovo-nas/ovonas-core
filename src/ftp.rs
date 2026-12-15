@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use ovonas_common::audit::{Actor, AuditEvent, AuditOutcome, AuditSource};
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use unftp_core::auth::{
     AuthenticationError, Authenticator, Credentials, Principal, UserDetail, UserDetailError,
@@ -77,6 +78,22 @@ impl fmt::Display for FtpUser {
 
 impl UserDetail for FtpUser {}
 
+async fn audit_auth(state: &AppState, username: &str, outcome: AuditOutcome) {
+    state
+        .audit
+        .record_lossy(
+            &AuditEvent::new(
+                AuditSource::Core,
+                Actor::user(username, None),
+                "auth.ftp.login",
+            )
+            .with_target(username)
+            .with_outcome(outcome)
+            .with_detail(serde_json::json!({ "protocol": "ftp" })),
+        )
+        .await;
+}
+
 #[derive(Debug)]
 struct FtpAuth {
     state: AppState,
@@ -90,11 +107,16 @@ impl Authenticator for FtpAuth {
         creds: &Credentials,
     ) -> Result<Principal, AuthenticationError> {
         if self.state.throttle.check(username).is_err() {
+            audit_auth(&self.state, username, AuditOutcome::Denied).await;
             return Err(AuthenticationError::BadUser);
         }
-        let user = users::find_by_username(&self.state.db, username)
-            .await
-            .map_err(|_| AuthenticationError::BadUser)?;
+        let user = match users::find_by_username(&self.state.db, username).await {
+            Ok(user) => user,
+            Err(_) => {
+                audit_auth(&self.state, username, AuditOutcome::Failure).await;
+                return Err(AuthenticationError::BadUser);
+            }
+        };
         let Some(user) = user else {
             if let Some(password) = creds.password.clone() {
                 let secret = ovonas_common::secret::SecretString::new(password);
@@ -104,16 +126,18 @@ impl Authenticator for FtpAuth {
                 .await;
             }
             self.state.throttle.record_failure(username);
+            audit_auth(&self.state, username, AuditOutcome::Failure).await;
             return Err(AuthenticationError::BadUser);
         };
         if user.disabled {
             self.state.throttle.record_failure(username);
+            audit_auth(&self.state, username, AuditOutcome::Denied).await;
             return Err(AuthenticationError::BadUser);
         }
-        let password = creds
-            .password
-            .clone()
-            .ok_or(AuthenticationError::BadPassword)?;
+        let Some(password) = creds.password.clone() else {
+            audit_auth(&self.state, username, AuditOutcome::Failure).await;
+            return Err(AuthenticationError::BadPassword);
+        };
         let secret = ovonas_common::secret::SecretString::new(password);
         let hash = user.password_hash.clone();
         let ok = tokio::task::spawn_blocking(move || {
@@ -123,11 +147,13 @@ impl Authenticator for FtpAuth {
         .map_err(|_| AuthenticationError::BadPassword)?;
         if ok {
             self.state.throttle.record_success(username);
+            audit_auth(&self.state, username, AuditOutcome::Success).await;
             Ok(Principal {
                 username: username.to_owned(),
             })
         } else {
             self.state.throttle.record_failure(username);
+            audit_auth(&self.state, username, AuditOutcome::Failure).await;
             Err(AuthenticationError::BadPassword)
         }
     }

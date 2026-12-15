@@ -44,6 +44,8 @@ pub struct AppState {
     pub started_at: DateTime<Utc>,
     /// 启动时加载的 `config.toml` 路径；`None` 表示只读配置（PATCH 返回 501）。
     pub config_path: Option<Arc<PathBuf>>,
+    /// 首次安装引导的创建锁（防止并发创建两个“第一个管理员”）。
+    pub setup_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -79,6 +81,7 @@ impl AppState {
             clock,
             started_at: Utc::now(),
             config_path: None,
+            setup_lock: Arc::new(tokio::sync::Mutex::new(())),
             db,
             config,
         }

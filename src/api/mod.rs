@@ -15,6 +15,7 @@ pub mod health;
 pub mod openapi;
 pub mod runtime;
 pub mod settings;
+pub mod setup;
 pub mod shares;
 pub mod storage;
 pub mod system;
@@ -37,6 +38,8 @@ pub fn router() -> Router<AppState> {
         .route("/auth/logout", post(auth::logout))
         .route("/auth/session", get(auth::session))
         .route("/auth/reauth", post(auth::reauth))
+        .route("/setup/status", get(setup::status))
+        .route("/setup/admin", post(setup::create_admin))
         .route("/apps", get(apps::list_apps))
         .route("/apps/{id}", get(apps::get_app))
         .route("/apps/{id}/install", post(apps::install_app))
@@ -135,6 +138,7 @@ pub(crate) fn rpc_result_kind(result: &ovonas_common::rpc::RpcResult) -> &'stati
         RpcResult::Identity(_) => "identity",
         RpcResult::Smb(_) => "smb",
         RpcResult::SmbPassword(_) => "smb_password",
+        RpcResult::Config(_) => "config",
         RpcResult::Nfs(_) => "nfs",
         RpcResult::RuntimeStatus(_) => "runtime_status",
         RpcResult::RuntimeContainers(_) => "runtime_containers",

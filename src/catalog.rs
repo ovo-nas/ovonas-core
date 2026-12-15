@@ -270,30 +270,124 @@ pub fn get(state: &AppState, id: &str) -> Result<AppDetail, ApiError> {
     })
 }
 
-/// 简单的 Compose 风险扫描；只做提示，不替代最终人工确认。
+/// Compose 风险扫描；只做提示，不替代最终人工确认。
+///
+/// 结构化解析 YAML 后按字段判断，避免 `privileged: "true"`、流式写法或注释
+/// 造成的字符串匹配绕过；无法解析时退回保守的文本扫描并提示人工确认。
 #[must_use]
 pub fn scan_risks(compose: &str) -> Vec<String> {
-    let lower = compose.to_ascii_lowercase();
     let mut risks = Vec::new();
-    if lower.contains("privileged: true") || lower.contains("privileged:true") {
-        risks.push("privileged：容器拥有完整 root 权限".to_owned());
-    }
-    if lower.contains("network_mode: host") || lower.contains("network_mode:host") {
-        risks.push("network_mode: host：共享宿主机网络命名空间".to_owned());
-    }
-    if lower.contains("pid: host") || lower.contains("pid:host") {
-        risks.push("pid: host：可见并操作宿主机进程".to_owned());
-    }
-    if lower.contains("cap_add") {
-        risks.push("cap_add：追加了 Linux capabilities".to_owned());
-    }
-    if lower.contains("docker.sock") {
-        risks.push("挂载 docker.sock：等效于宿主机 root".to_owned());
-    }
-    if lower.contains("/proc") || lower.contains("/sys") || lower.contains("devices:") {
-        risks.push("挂载了敏感宿主机路径/设备".to_owned());
+    match serde_yaml::from_str::<serde_yaml::Value>(compose) {
+        Ok(value) => walk_compose(&value, &mut risks),
+        Err(_) => {
+            push_once(
+                &mut risks,
+                "compose 不是合法 YAML：无法自动评估风险，请人工确认".to_owned(),
+            );
+            scan_risks_text(compose, &mut risks);
+        }
     }
     risks
+}
+
+fn push_once(risks: &mut Vec<String>, risk: String) {
+    if !risks.iter().any(|existing| existing == &risk) {
+        risks.push(risk);
+    }
+}
+
+fn walk_compose(value: &serde_yaml::Value, risks: &mut Vec<String>) {
+    match value {
+        serde_yaml::Value::Mapping(map) => {
+            for (key, item) in map {
+                let key = key.as_str().unwrap_or_default();
+                match key {
+                    "privileged" if yaml_truthy(item) => {
+                        push_once(risks, "privileged：容器拥有完整 root 权限".to_owned());
+                    }
+                    "network_mode"
+                        if yaml_str(item).is_some_and(|v| v.eq_ignore_ascii_case("host")) =>
+                    {
+                        push_once(
+                            risks,
+                            "network_mode: host：共享宿主机网络命名空间".to_owned(),
+                        );
+                    }
+                    "pid" if yaml_str(item).is_some_and(|v| v.eq_ignore_ascii_case("host")) => {
+                        push_once(risks, "pid: host：可见并操作宿主机进程".to_owned());
+                    }
+                    "cap_add" if yaml_non_empty(item) => {
+                        push_once(risks, "cap_add：追加了 Linux capabilities".to_owned());
+                    }
+                    "devices" if yaml_non_empty(item) => {
+                        push_once(risks, "挂载了敏感宿主机路径/设备".to_owned());
+                    }
+                    _ => {}
+                }
+                walk_compose(item, risks);
+            }
+        }
+        serde_yaml::Value::Sequence(items) => {
+            for item in items {
+                walk_compose(item, risks);
+            }
+        }
+        serde_yaml::Value::String(text) => {
+            if text.contains("docker.sock") {
+                push_once(risks, "挂载 docker.sock：等效于宿主机 root".to_owned());
+            }
+            if text.starts_with("/proc") || text.starts_with("/sys") || text.starts_with("/dev/") {
+                push_once(risks, "挂载了敏感宿主机路径/设备".to_owned());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn yaml_str(value: &serde_yaml::Value) -> Option<&str> {
+    value.as_str()
+}
+
+fn yaml_truthy(value: &serde_yaml::Value) -> bool {
+    match value {
+        serde_yaml::Value::Bool(value) => *value,
+        serde_yaml::Value::String(text) => text.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+fn yaml_non_empty(value: &serde_yaml::Value) -> bool {
+    match value {
+        serde_yaml::Value::Sequence(items) => !items.is_empty(),
+        serde_yaml::Value::String(text) => !text.trim().is_empty(),
+        serde_yaml::Value::Mapping(map) => !map.is_empty(),
+        _ => false,
+    }
+}
+
+fn scan_risks_text(compose: &str, risks: &mut Vec<String>) {
+    let lower = compose.to_ascii_lowercase();
+    if lower.contains("privileged: true") || lower.contains("privileged:true") {
+        push_once(risks, "privileged：容器拥有完整 root 权限".to_owned());
+    }
+    if lower.contains("network_mode: host") || lower.contains("network_mode:host") {
+        push_once(
+            risks,
+            "network_mode: host：共享宿主机网络命名空间".to_owned(),
+        );
+    }
+    if lower.contains("pid: host") || lower.contains("pid:host") {
+        push_once(risks, "pid: host：可见并操作宿主机进程".to_owned());
+    }
+    if lower.contains("cap_add") {
+        push_once(risks, "cap_add：追加了 Linux capabilities".to_owned());
+    }
+    if lower.contains("docker.sock") {
+        push_once(risks, "挂载 docker.sock：等效于宿主机 root".to_owned());
+    }
+    if lower.contains("/proc") || lower.contains("/sys") || lower.contains("devices:") {
+        push_once(risks, "挂载了敏感宿主机路径/设备".to_owned());
+    }
 }
 
 #[cfg(test)]
@@ -305,6 +399,22 @@ mod tests {
         let text = "services:\n  app:\n    privileged: true\n    network_mode: host\n";
         let risks = scan_risks(text);
         assert_eq!(risks.len(), 2);
+    }
+
+    #[test]
+    fn scans_structured_variants() {
+        let flow = "services:\n  app: {privileged: \"true\", network_mode: \"host\"}\n";
+        let risks = scan_risks(flow);
+        assert!(risks.iter().any(|r| r.contains("privileged")));
+        assert!(risks.iter().any(|r| r.contains("network_mode")));
+
+        let comments = "services:\n  app:\n    # privileged: true\n    image: nginx\n";
+        assert!(scan_risks(comments).is_empty());
+
+        let mounts = "services:\n  app:\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n      - /proc:/host/proc\n";
+        let risks = scan_risks(mounts);
+        assert!(risks.iter().any(|r| r.contains("docker.sock")));
+        assert!(risks.iter().any(|r| r.contains("敏感")));
     }
 
     #[test]
