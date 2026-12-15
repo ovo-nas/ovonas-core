@@ -7,11 +7,13 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use ovonas_common::audit::{Actor, AuditEvent, AuditOutcome, AuditSource};
+use ovonas_common::rpc::FILE_CHUNK_MAX;
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use unftp_core::auth::{
     AuthenticationError, Authenticator, Credentials, Principal, UserDetail, UserDetailError,
@@ -26,9 +28,6 @@ use crate::error::ApiError;
 use crate::file_access::FileAccess;
 use crate::shares::{self, ShareProtocol, ShareRecord};
 use crate::users;
-
-/// 单文件缓冲上限（FTP 的 RETR/STOR 在 v1 用内存缓冲）。
-const MAX_TRANSFER_BYTES: u64 = 512 * 1024 * 1024;
 
 /// 启动 FTP 服务。
 pub async fn run(state: AppState) {
@@ -345,17 +344,44 @@ impl StorageBackend<FtpUser> for ShareBackend {
         if target.rel.is_empty() {
             return Err(FtpError::from(ErrorKind::PermanentFileNotAvailable));
         }
-        let data = target
+        let handle = target
             .access
-            .read_all(&target.rel, MAX_TRANSFER_BYTES)
+            .open_read(&target.rel)
             .await
             .map_err(|error| error_to_ftp(&error, ErrorKind::PermanentFileNotAvailable))?;
-        let start = usize::try_from(start_pos)
-            .unwrap_or(usize::MAX)
-            .min(data.len());
-        Ok(Box::new(VecReader {
-            data: data[start..].to_vec(),
-            pos: 0,
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+        let access = target.access.clone();
+        let read_handle = handle.clone();
+        tokio::spawn(async move {
+            let mut offset = start_pos.min(read_handle.size);
+            while offset < read_handle.size {
+                let len = (read_handle.size - offset).min(u64::from(FILE_CHUNK_MAX)) as u32;
+                match access.read_chunk(&read_handle, offset, len).await {
+                    Ok((bytes, eof)) => {
+                        if bytes.is_empty() {
+                            break;
+                        }
+                        let read = bytes.len() as u64;
+                        if tx.send(Ok(bytes)).await.is_err() {
+                            break;
+                        }
+                        offset += read;
+                        if eof {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Err(std::io::Error::other(error.to_string()))).await;
+                        break;
+                    }
+                }
+            }
+            let _ = access.close_read(&read_handle).await;
+        });
+        Ok(Box::new(ChannelReader {
+            rx: Mutex::new(rx),
+            pending: Vec::new(),
+            pending_pos: 0,
         }))
     }
 
@@ -377,21 +403,40 @@ impl StorageBackend<FtpUser> for ShareBackend {
         if target.read_only || target.rel.is_empty() {
             return Err(FtpError::from(ErrorKind::PermissionDenied));
         }
-        let mut data = Vec::new();
-        let mut limited = (&mut input).take(MAX_TRANSFER_BYTES + 1);
-        limited
-            .read_to_end(&mut data)
-            .await
-            .map_err(|error| FtpError::new(ErrorKind::LocalError, error))?;
-        if data.len() as u64 > MAX_TRANSFER_BYTES {
-            return Err(FtpError::from(ErrorKind::InsufficientStorageSpaceError));
-        }
-        target
+        // 流式写入 Helper 分块会话，内存占用固定在单个分块大小，支持超大文件。
+        let session = target
             .access
-            .write_all(&target.rel, &data, true)
+            .open_write(&target.rel, true)
             .await
             .map_err(|error| error_to_ftp(&error, ErrorKind::LocalError))?;
-        Ok(data.len() as u64)
+        let mut offset = 0u64;
+        let mut buffer = vec![0u8; FILE_CHUNK_MAX as usize];
+        loop {
+            let read = match input.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) => {
+                    target.access.abort_write(&session).await;
+                    return Err(FtpError::new(ErrorKind::LocalError, error));
+                }
+            };
+            if let Err(error) = target
+                .access
+                .write_chunk(&session, offset, &buffer[..read])
+                .await
+            {
+                target.access.abort_write(&session).await;
+                return Err(error_to_ftp(&error, ErrorKind::LocalError));
+            }
+            offset += read as u64;
+        }
+        match target.access.close_write(&session).await {
+            Ok(_) => Ok(offset),
+            Err(error) => {
+                target.access.abort_write(&session).await;
+                Err(error_to_ftp(&error, ErrorKind::LocalError))
+            }
+        }
     }
 
     async fn del<P: AsRef<Path> + Send + std::fmt::Debug>(
@@ -489,22 +534,49 @@ fn split_parent(rel: &str) -> Result<(String, String), FtpError> {
     Ok((parent.to_owned(), name.to_owned()))
 }
 
-struct VecReader {
-    data: Vec<u8>,
-    pos: usize,
+struct ChannelReader {
+    rx: Mutex<tokio::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>>,
+    pending: Vec<u8>,
+    pending_pos: usize,
 }
 
-impl AsyncRead for VecReader {
+impl AsyncRead for ChannelReader {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let remaining = &self.data[self.pos..];
-        let len = remaining.len().min(buf.remaining());
-        buf.put_slice(&remaining[..len]);
-        self.pos += len;
-        std::task::Poll::Ready(Ok(()))
+    ) -> Poll<std::io::Result<()>> {
+        loop {
+            if self.pending_pos < self.pending.len() {
+                let available = &self.pending[self.pending_pos..];
+                let len = available.len().min(buf.remaining());
+                buf.put_slice(&available[..len]);
+                self.pending_pos += len;
+                if self.pending_pos >= self.pending.len() {
+                    self.pending.clear();
+                    self.pending_pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            let polled = {
+                let mut rx = match self.rx.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        return Poll::Ready(Err(std::io::Error::other("FTP 读取通道锁失效")));
+                    }
+                };
+                rx.poll_recv(cx)
+            };
+            match polled {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(Some(Ok(chunk))) => {
+                    self.pending = chunk;
+                    self.pending_pos = 0;
+                }
+                Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(error)),
+            }
+        }
     }
 }
 
@@ -579,6 +651,29 @@ impl Metadata for FtpMeta {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn channel_reader_streams_chunks_across_small_reads() {
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        tx.send(Ok(b"hello".to_vec())).await.expect("send");
+        tx.send(Ok(b" world".to_vec())).await.expect("send");
+        drop(tx);
+        let mut reader = ChannelReader {
+            rx: Mutex::new(rx),
+            pending: Vec::new(),
+            pending_pos: 0,
+        };
+        let mut out = Vec::new();
+        let mut buf = [0u8; 3];
+        loop {
+            let read = reader.read(&mut buf).await.expect("read");
+            if read == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..read]);
+        }
+        assert_eq!(out, b"hello world");
+    }
+
     #[test]
     fn splits_virtual_paths() {
         assert_eq!(
@@ -587,14 +682,5 @@ mod tests {
         );
         assert!(split_parent("a/..").is_err());
         assert!(split_parent("..").is_err());
-    }
-
-    #[test]
-    fn vec_reader_reads_all() {
-        let reader = VecReader {
-            data: b"hello".to_vec(),
-            pos: 0,
-        };
-        assert_eq!(reader.data.len(), 5);
     }
 }
