@@ -32,6 +32,7 @@ pub struct ShareView {
     pub comment: Option<String>,
     pub allowed_users: Vec<i64>,
     pub allowed_groups: Vec<i64>,
+    pub nfs_clients: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -50,6 +51,7 @@ impl From<ShareRecord> for ShareView {
             comment: record.comment,
             allowed_users: record.allowed_users,
             allowed_groups: record.allowed_groups,
+            nfs_clients: record.nfs_clients,
             created_at: record.created_at,
             updated_at: record.updated_at,
         }
@@ -85,6 +87,8 @@ pub struct CreateShareRequest {
     pub allowed_users: Vec<i64>,
     #[serde(default)]
     pub allowed_groups: Vec<i64>,
+    #[serde(default)]
+    pub nfs_clients: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -101,6 +105,7 @@ pub struct UpdateShareRequest {
     pub comment: Option<String>,
     pub allowed_users: Option<Vec<i64>>,
     pub allowed_groups: Option<Vec<i64>>,
+    pub nfs_clients: Option<String>,
 }
 
 fn parse_pool(raw: &str) -> Result<PoolId, ApiError> {
@@ -150,13 +155,16 @@ pub async fn create_share(
             comment: payload.comment,
             allowed_users: payload.allowed_users,
             allowed_groups: payload.allowed_groups,
+            nfs_clients: payload.nfs_clients.unwrap_or_else(|| "*".to_owned()),
         },
     )
     .await?;
 
     audit_share(&state, &auth, "share.create", &share, AuditOutcome::Success).await;
-    if share.protocol == ShareProtocol::Smb {
-        crate::smb::apply_or_warn(&state, "share.create").await;
+    match share.protocol {
+        ShareProtocol::Smb => crate::smb::apply_or_warn(&state, "share.create").await,
+        ShareProtocol::Nfs => crate::nfs::apply_or_warn(&state, "share.create").await,
+        ShareProtocol::Webdav | ShareProtocol::Ftp => {}
     }
     Ok((StatusCode::CREATED, Json(share.into())))
 }
@@ -193,6 +201,7 @@ pub async fn update_share(
             comment: payload.comment,
             allowed_users: payload.allowed_users,
             allowed_groups: payload.allowed_groups,
+            nfs_clients: payload.nfs_clients,
         },
     )
     .await?;
@@ -204,6 +213,11 @@ pub async fn update_share(
         AuditOutcome::Success,
     )
     .await;
+    match updated.protocol {
+        ShareProtocol::Smb => crate::smb::apply_or_warn(&state, "share.update").await,
+        ShareProtocol::Nfs => crate::nfs::apply_or_warn(&state, "share.update").await,
+        ShareProtocol::Webdav | ShareProtocol::Ftp => {}
+    }
     Ok(Json(updated.into()))
 }
 
@@ -217,8 +231,10 @@ pub async fn delete_share(
     let share = shares::get(&state.db, &id).await?;
     shares::delete(&state.db, &id).await?;
     audit_share(&state, &auth, "share.delete", &share, AuditOutcome::Success).await;
-    if share.protocol == ShareProtocol::Smb {
-        crate::smb::apply_or_warn(&state, "share.delete").await;
+    match share.protocol {
+        ShareProtocol::Smb => crate::smb::apply_or_warn(&state, "share.delete").await,
+        ShareProtocol::Nfs => crate::nfs::apply_or_warn(&state, "share.delete").await,
+        ShareProtocol::Webdav | ShareProtocol::Ftp => {}
     }
     Ok(StatusCode::NO_CONTENT)
 }

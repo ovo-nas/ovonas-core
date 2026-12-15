@@ -100,6 +100,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     //     Helper 不可达时只告警，Core 仍然可以启动并显示降级状态。
     ovonas_core::identity_sync::reconcile(&state).await;
     ovonas_core::smb::apply_or_warn(&state, "startup").await;
+    ovonas_core::nfs::apply_or_warn(&state, "startup").await;
 
     // 5. 重启恢复：不自动重试任何任务。
     let interrupted = state.tasks.recover_interrupted().await?;

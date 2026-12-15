@@ -135,6 +135,7 @@ pub(crate) fn rpc_result_kind(result: &ovonas_common::rpc::RpcResult) -> &'stati
         RpcResult::Identity(_) => "identity",
         RpcResult::Smb(_) => "smb",
         RpcResult::SmbPassword(_) => "smb_password",
+        RpcResult::Nfs(_) => "nfs",
         RpcResult::RuntimeStatus(_) => "runtime_status",
         RpcResult::RuntimeContainers(_) => "runtime_containers",
         RpcResult::File(_) => "file",

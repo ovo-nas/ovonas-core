@@ -65,6 +65,39 @@ async fn administrator_can_crud_shares() {
     assert_eq!(updated.body["read_only"], false);
     assert_eq!(updated.body["comment"], "Movies");
 
+    let nfs = app
+        .post_json(
+            "/api/v1/shares",
+            json!({
+                "name": "nfsmedia",
+                "protocol": "nfs",
+                "pool_id": pool,
+                "path": "movies",
+                "nfs_clients": "192.168.1.0/24 10.0.0.5"
+            }),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+    assert_eq!(nfs.status, StatusCode::CREATED, "{}", nfs.raw_body);
+    assert_eq!(nfs.body["nfs_clients"], "192.168.1.0/24 10.0.0.5");
+
+    let bad_clients = app
+        .post_json(
+            "/api/v1/shares",
+            json!({
+                "name": "badnfs",
+                "protocol": "nfs",
+                "pool_id": pool,
+                "path": "x",
+                "nfs_clients": "*(rw)"
+            }),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+    assert_eq!(bad_clients.status, StatusCode::BAD_REQUEST);
+
     let deleted = app
         .delete_json(
             &format!("/api/v1/shares/{id}"),

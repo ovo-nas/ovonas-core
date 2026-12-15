@@ -21,6 +21,7 @@ pub enum ShareProtocol {
     Smb,
     Webdav,
     Ftp,
+    Nfs,
 }
 
 impl ShareProtocol {
@@ -30,6 +31,7 @@ impl ShareProtocol {
             Self::Smb => "smb",
             Self::Webdav => "webdav",
             Self::Ftp => "ftp",
+            Self::Nfs => "nfs",
         }
     }
 
@@ -38,9 +40,10 @@ impl ShareProtocol {
             "smb" | "cifs" => Ok(Self::Smb),
             "webdav" => Ok(Self::Webdav),
             "ftp" => Ok(Self::Ftp),
+            "nfs" => Ok(Self::Nfs),
             other => Err(ApiError::validation(
                 "不支持的共享协议",
-                format!("{other}（只支持 smb / webdav / ftp）"),
+                format!("{other}（只支持 smb / webdav / ftp / nfs）"),
             )),
         }
     }
@@ -71,6 +74,8 @@ pub struct ShareRecord {
     pub allowed_users: Vec<i64>,
     /// 允许访问的 ovoNAS 组 id；与 allowed_users 取并集。
     pub allowed_groups: Vec<i64>,
+    /// NFS 客户端列表（空格分隔的客户端/CIDR）；仅 NFS 共享使用。
+    pub nfs_clients: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -88,6 +93,7 @@ pub struct NewShare {
     pub comment: Option<String>,
     pub allowed_users: Vec<i64>,
     pub allowed_groups: Vec<i64>,
+    pub nfs_clients: String,
 }
 
 /// 部分更新；`None` 表示不修改。
@@ -101,9 +107,10 @@ pub struct SharePatch {
     pub comment: Option<String>,
     pub allowed_users: Option<Vec<i64>>,
     pub allowed_groups: Option<Vec<i64>>,
+    pub nfs_clients: Option<String>,
 }
 
-const COLUMNS: &str = "id, name, protocol, pool_id, path, read_only, guest_ok, enabled, comment, allowed_users, allowed_groups, created_at, updated_at";
+const COLUMNS: &str = "id, name, protocol, pool_id, path, read_only, guest_ok, enabled, comment, allowed_users, allowed_groups, nfs_clients, created_at, updated_at";
 
 fn decode(row: &SqliteRow) -> Result<ShareRecord, ApiError> {
     let protocol: String = row.try_get("protocol").map_err(ApiError::from)?;
@@ -122,6 +129,7 @@ fn decode(row: &SqliteRow) -> Result<ShareRecord, ApiError> {
         comment: row.try_get("comment").map_err(ApiError::from)?,
         allowed_users: parse_ids(row, "allowed_users")?,
         allowed_groups: parse_ids(row, "allowed_groups")?,
+        nfs_clients: row.try_get("nfs_clients").map_err(ApiError::from)?,
         created_at: row.try_get("created_at").map_err(ApiError::from)?,
         updated_at: row.try_get("updated_at").map_err(ApiError::from)?,
     })
@@ -179,6 +187,30 @@ pub fn validate_path(path: &str) -> Result<String, ApiError> {
     Ok(path.to_owned())
 }
 
+/// NFS 客户端列表：空格分隔的单个客户端/CIDR；禁止括号与换行，避免注入 exports 选项。
+pub fn validate_nfs_clients(clients: &str) -> Result<String, ApiError> {
+    let clients = clients.trim();
+    if clients.is_empty() {
+        return Err(ApiError::validation(
+            "NFS 客户端列表不能为空",
+            "nfs_clients",
+        ));
+    }
+    let mut out = Vec::new();
+    for token in clients.split_whitespace() {
+        if token.len() > 64
+            || token.contains(['(', ')', '\n', '\r', '\0', ','])
+            || !token.chars().all(|ch| {
+                ch.is_ascii_alphanumeric() || matches!(ch, '.' | ':' | '/' | '-' | '*' | '_')
+            })
+        {
+            return Err(ApiError::validation("NFS 客户端格式不合法", token));
+        }
+        out.push(token);
+    }
+    Ok(out.join(" "))
+}
+
 /// 列出共享；`protocol` 可选过滤。
 pub async fn list(
     pool: &SqlitePool,
@@ -224,8 +256,8 @@ pub async fn create(pool: &SqlitePool, new: NewShare) -> Result<ShareRecord, Api
     sqlx::query(
         "INSERT INTO shares \
          (id, name, protocol, pool_id, path, read_only, guest_ok, enabled, comment, \
-          allowed_users, allowed_groups, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+          allowed_users, allowed_groups, nfs_clients, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
     )
     .bind(&id)
     .bind(&name)
@@ -242,6 +274,7 @@ pub async fn create(pool: &SqlitePool, new: NewShare) -> Result<ShareRecord, Api
     )
     .bind(encode_ids(&new.allowed_users)?)
     .bind(encode_ids(&new.allowed_groups)?)
+    .bind(validate_nfs_clients(&new.nfs_clients)?)
     .bind(now)
     .execute(pool)
     .await
@@ -314,6 +347,14 @@ pub async fn update(
             .await
             .map_err(ApiError::from)?;
     }
+    if let Some(clients) = patch.nfs_clients {
+        sqlx::query("UPDATE shares SET nfs_clients = ?1 WHERE id = ?2")
+            .bind(validate_nfs_clients(&clients)?)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(ApiError::from)?;
+    }
     sqlx::query("UPDATE shares SET updated_at = ?1 WHERE id = ?2")
         .bind(now)
         .bind(id)
@@ -375,6 +416,9 @@ mod tests {
             ShareProtocol::parse("cifs").expect("cifs"),
             ShareProtocol::Smb
         );
-        assert!(ShareProtocol::parse("nfs").is_err());
+        assert_eq!(
+            ShareProtocol::parse("nfs").expect("nfs"),
+            ShareProtocol::Nfs
+        );
     }
 }
