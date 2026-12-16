@@ -17,7 +17,7 @@ name = "ovonas-core"
 path = "src/main.rs"
 
 [dependencies]
-dav-server = { version = "0.12", default-features = false }
+dav-server = { version = "0.12", default-features = false, features = ["proppatch"] }
 libunftp = { version = "0.27", default-features = false, features = ["ring"] }
 unftp-core = "0.1"
 async-trait = "0.1"

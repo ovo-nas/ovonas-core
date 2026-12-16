@@ -5,8 +5,10 @@
 //! * 文件 I/O 全部经 [`FileAccess`] → Helper，Core 不直接碰用户数据；
 //! * `read_only` 共享拒绝所有写方法；删除进回收站。
 
+use std::future::Future;
 use std::io::BufReader;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,8 +23,8 @@ use dav_server::DavHandler;
 use dav_server::davpath::DavPath;
 use dav_server::fakels::FakeLs;
 use dav_server::fs::{
-    DavDirEntry, DavFile, DavFileSystem, DavMetaData, FsError, FsFuture, FsStream, OpenOptions,
-    ReadDirMeta,
+    DavDirEntry, DavFile, DavFileSystem, DavMetaData, DavProp, FsError, FsFuture, FsStream,
+    OpenOptions, ReadDirMeta,
 };
 use ovonas_common::audit::{Actor, AuditEvent, AuditOutcome, AuditSource};
 use ovonas_common::error::codes;
@@ -198,6 +200,9 @@ async fn handle(State(state): State<AppState>, request: Request) -> Response {
     let fs = ShareFs {
         access,
         read_only: share.read_only,
+        state: state.clone(),
+        pool_id: share.pool_id.to_string(),
+        base: share.path.trim().trim_matches('/').to_owned(),
     };
     let prefix = format!("/{share_name}");
     let dav = DavHandler::builder()
@@ -357,6 +362,89 @@ fn rel_path(path: &DavPath) -> Result<String, FsError> {
 struct ShareFs {
     access: FileAccess,
     read_only: bool,
+    state: AppState,
+    pool_id: String,
+    base: String,
+}
+
+impl ShareFs {
+    fn full_path(&self, rel: &str) -> String {
+        let rel = rel.trim().trim_matches('/');
+        if self.base.is_empty() {
+            rel.to_owned()
+        } else if rel.is_empty() {
+            self.base.clone()
+        } else {
+            format!("{}/{}", self.base, rel)
+        }
+    }
+
+    async fn delete_props(&self, rel: &str) {
+        let full = self.full_path(rel);
+        let prefix = format!("{full}/%");
+        if let Err(error) = sqlx::query(
+            "DELETE FROM webdav_properties WHERE pool_id = ?1 \
+             AND (path = ?2 OR path LIKE ?3)",
+        )
+        .bind(&self.pool_id)
+        .bind(&full)
+        .bind(&prefix)
+        .execute(&self.state.db)
+        .await
+        {
+            tracing::warn!(%error, path = %full, "清理 WebDAV 属性失败");
+        }
+    }
+
+    async fn move_props(&self, from_rel: &str, to_rel: &str) {
+        let from = self.full_path(from_rel);
+        let to = self.full_path(to_rel);
+        if from == to {
+            return;
+        }
+        let result: Result<(), sqlx::Error> = async {
+            let mut tx = self.state.db.begin().await?;
+            // 覆盖目标时，目标路径原有的死属性一并清理。
+            let to_prefix = format!("{to}/%");
+            sqlx::query(
+                "DELETE FROM webdav_properties WHERE pool_id = ?1 \
+                 AND (path = ?2 OR path LIKE ?3)",
+            )
+            .bind(&self.pool_id)
+            .bind(&to)
+            .bind(&to_prefix)
+            .execute(&mut *tx)
+            .await?;
+            let from_prefix = format!("{from}/%");
+            let rows = sqlx::query(
+                "SELECT id, path FROM webdav_properties \
+                 WHERE pool_id = ?1 AND (path = ?2 OR path LIKE ?3)",
+            )
+            .bind(&self.pool_id)
+            .bind(&from)
+            .bind(&from_prefix)
+            .fetch_all(&mut *tx)
+            .await?;
+            for row in rows {
+                use sqlx::Row as _;
+                let id: i64 = row.try_get("id")?;
+                let old_path: String = row.try_get("path")?;
+                let suffix = old_path.strip_prefix(&from).unwrap_or_default();
+                let new_path = format!("{to}{suffix}");
+                sqlx::query("UPDATE webdav_properties SET path = ?1 WHERE id = ?2")
+                    .bind(&new_path)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, from = %from, to = %to, "迁移 WebDAV 属性失败");
+        }
+    }
 }
 
 #[async_trait]
@@ -466,7 +554,9 @@ impl DavFileSystem for ShareFs {
             self.access
                 .trash(&rel)
                 .await
-                .map_err(|error| fs_error(&error))
+                .map_err(|error| fs_error(&error))?;
+            self.delete_props(&rel).await;
+            Ok(())
         })
     }
 
@@ -485,7 +575,142 @@ impl DavFileSystem for ShareFs {
                 .rename(&from, &to, true)
                 .await
                 .map_err(|error| fs_error(&error))?;
+            self.move_props(&from, &to).await;
             Ok(())
+        })
+    }
+
+    fn have_props<'a>(
+        &'a self,
+        path: &'a DavPath,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move { rel_path(path).is_ok() })
+    }
+
+    fn get_props<'a>(&'a self, path: &'a DavPath, _do_content: bool) -> FsFuture<'a, Vec<DavProp>> {
+        Box::pin(async move {
+            let rel = rel_path(path)?;
+            let full = self.full_path(&rel);
+            let rows = sqlx::query(
+                "SELECT name, namespace, prefix, xml FROM webdav_properties \
+                 WHERE pool_id = ?1 AND path = ?2 ORDER BY namespace, name",
+            )
+            .bind(&self.pool_id)
+            .bind(&full)
+            .fetch_all(&self.state.db)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, path = %full, "读取 WebDAV 属性失败");
+                FsError::GeneralFailure
+            })?;
+            let mut props = Vec::with_capacity(rows.len());
+            for row in rows {
+                use sqlx::Row as _;
+                let name: String = row.try_get("name").map_err(|_| FsError::GeneralFailure)?;
+                let namespace: String = row
+                    .try_get("namespace")
+                    .map_err(|_| FsError::GeneralFailure)?;
+                let prefix: Option<String> =
+                    row.try_get("prefix").map_err(|_| FsError::GeneralFailure)?;
+                let xml: Option<Vec<u8>> =
+                    row.try_get("xml").map_err(|_| FsError::GeneralFailure)?;
+                props.push(DavProp {
+                    name,
+                    prefix,
+                    namespace: (!namespace.is_empty()).then_some(namespace),
+                    xml,
+                });
+            }
+            Ok(props)
+        })
+    }
+
+    fn get_prop<'a>(&'a self, path: &'a DavPath, prop: DavProp) -> FsFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            let rel = rel_path(path)?;
+            let full = self.full_path(&rel);
+            let namespace = prop.namespace.unwrap_or_default();
+            let row = sqlx::query(
+                "SELECT xml FROM webdav_properties \
+                 WHERE pool_id = ?1 AND path = ?2 AND name = ?3 AND namespace = ?4",
+            )
+            .bind(&self.pool_id)
+            .bind(&full)
+            .bind(&prop.name)
+            .bind(&namespace)
+            .fetch_optional(&self.state.db)
+            .await
+            .map_err(|_| FsError::GeneralFailure)?;
+            let Some(row) = row else {
+                return Err(FsError::NotFound);
+            };
+            use sqlx::Row as _;
+            let xml: Option<Vec<u8>> = row.try_get("xml").map_err(|_| FsError::GeneralFailure)?;
+            Ok(xml.unwrap_or_default())
+        })
+    }
+
+    fn patch_props<'a>(
+        &'a self,
+        path: &'a DavPath,
+        patch: Vec<(bool, DavProp)>,
+    ) -> FsFuture<'a, Vec<(StatusCode, DavProp)>> {
+        Box::pin(async move {
+            if self.read_only {
+                return Err(FsError::Forbidden);
+            }
+            let rel = rel_path(path)?;
+            self.access
+                .stat(&rel)
+                .await
+                .map_err(|error| fs_error(&error))?;
+            let full = self.full_path(&rel);
+            let mut tx = self
+                .state
+                .db
+                .begin()
+                .await
+                .map_err(|_| FsError::GeneralFailure)?;
+            let mut result = Vec::with_capacity(patch.len());
+            for (set, prop) in patch {
+                let namespace = prop.namespace.clone().unwrap_or_default();
+                if set {
+                    let xml = prop.xml.clone().unwrap_or_default();
+                    let now = chrono::Utc::now().to_rfc3339();
+                    sqlx::query(
+                        "INSERT INTO webdav_properties \
+                         (pool_id, path, name, namespace, prefix, xml, updated_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                         ON CONFLICT(pool_id, path, name, namespace) DO UPDATE SET \
+                         prefix = excluded.prefix, xml = excluded.xml, updated_at = excluded.updated_at",
+                    )
+                    .bind(&self.pool_id)
+                    .bind(&full)
+                    .bind(&prop.name)
+                    .bind(&namespace)
+                    .bind(&prop.prefix)
+                    .bind(&xml)
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|_| FsError::GeneralFailure)?;
+                } else {
+                    sqlx::query(
+                        "DELETE FROM webdav_properties \
+                         WHERE pool_id = ?1 AND path = ?2 AND name = ?3 AND namespace = ?4",
+                    )
+                    .bind(&self.pool_id)
+                    .bind(&full)
+                    .bind(&prop.name)
+                    .bind(&namespace)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|_| FsError::GeneralFailure)?;
+                }
+                result.push((StatusCode::OK, prop));
+            }
+            tx.commit().await.map_err(|_| FsError::GeneralFailure)?;
+            Ok(result)
         })
     }
 }
