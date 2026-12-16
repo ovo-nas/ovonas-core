@@ -51,6 +51,10 @@ clap = { version = "4", features = ["derive", "env"] }
 nix = { version = "0.30", default-features = false, features = ["fs"] }
 # SSE 需要 `Stream`：workspace 里没有声明，按 ADR-0001 的例外规则在这里固定版本。
 futures-util = "0.3"
+# 内置 WebDAV 可选 TLS（FTPS 由 libunftp 提供；证书格式解析共用 rustls）。
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = "0.26"
+rustls-pemfile = "2"
 
 [dev-dependencies]
 tempfile = "3"

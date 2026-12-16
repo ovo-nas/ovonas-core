@@ -5,6 +5,9 @@
 //! * 文件 I/O 全部经 [`FileAccess`] → Helper，Core 不直接碰用户数据；
 //! * `read_only` 共享拒绝所有写方法；删除进回收站。
 
+use std::io::BufReader;
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -42,10 +45,119 @@ pub async fn run(state: AppState) {
             return;
         }
     };
-    tracing::info!(bind, "WebDAV 服务已启动");
-    let app = Router::new().fallback(any(handle)).with_state(state);
-    if let Err(error) = axum::serve(listener, app).await {
-        tracing::error!(%error, "WebDAV 服务退出");
+    let app = Router::new()
+        .fallback(any(handle))
+        .with_state(state.clone());
+
+    // 可选 TLS：与 FTP/FTPS 共用 `[server.tls]` 证书配置。启用 TLS 时必须提供
+    // 有效证书与私钥，否则拒绝启动明文 WebDAV（Basic Auth 不应以明文传输）。
+    if state.config.server.tls.enabled {
+        let acceptor = match build_tls_acceptor(&state) {
+            Ok(acceptor) => acceptor,
+            Err(error) => {
+                tracing::error!(bind, %error, "WebDAV TLS 初始化失败，拒绝以明文启动");
+                return;
+            }
+        };
+        tracing::info!(bind, tls = true, "WebDAV 服务已启动（HTTPS）");
+        let tls_listener = TlsListener {
+            tcp: listener,
+            acceptor,
+        };
+        if let Err(error) = axum::serve(tls_listener, app).await {
+            tracing::error!(%error, "WebDAV 服务退出");
+        }
+    } else {
+        tracing::info!(bind, tls = false, "WebDAV 服务已启动");
+        if let Err(error) = axum::serve(listener, app).await {
+            tracing::error!(%error, "WebDAV 服务退出");
+        }
+    }
+}
+
+/// 从 `server.tls` 加载证书/私钥并构造 TLS acceptor。
+#[allow(deprecated)]
+fn build_tls_acceptor(state: &AppState) -> Result<tokio_rustls::TlsAcceptor, String> {
+    let tls = &state.config.server.tls;
+    let cert_path = tls
+        .certificate
+        .as_ref()
+        .ok_or_else(|| "缺少 server.tls.certificate".to_owned())?;
+    let key_path = tls
+        .private_key
+        .as_ref()
+        .ok_or_else(|| "缺少 server.tls.private_key".to_owned())?;
+
+    let mut cert_reader = BufReader::new(
+        std::fs::File::open(cert_path)
+            .map_err(|error| format!("无法打开证书 {}：{error}", cert_path.display()))?,
+    );
+    let certs = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("证书 PEM 解析失败：{error}"))?;
+    if certs.is_empty() {
+        return Err(format!("证书 {} 中没有有效证书", cert_path.display()));
+    }
+
+    let mut key_reader = BufReader::new(
+        std::fs::File::open(key_path)
+            .map_err(|error| format!("无法打开私钥 {}：{error}", key_path.display()))?,
+    );
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|error| format!("私钥 PEM 解析失败：{error}"))?
+        .ok_or_else(|| format!("私钥 {} 中没有有效私钥", key_path.display()))?;
+
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|error| format!("TLS 协议版本初始化失败：{error}"))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|error| format!("证书与私钥不匹配或无效：{error}"))?;
+
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+}
+
+/// axum `Listener` 适配器：每接受一个 TCP 连接后执行 TLS 握手。
+struct TlsListener {
+    tcp: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+}
+
+impl axum::serve::Listener for TlsListener {
+    type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.tcp.accept().await {
+                Ok((stream, addr)) => {
+                    match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        self.acceptor.accept(stream),
+                    )
+                    .await
+                    {
+                        Ok(Ok(tls)) => return (tls, addr),
+                        Ok(Err(error)) => {
+                            tracing::debug!(%error, "WebDAV TLS 握手失败");
+                        }
+                        Err(_) => {
+                            tracing::debug!("WebDAV TLS 握手超时");
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "WebDAV accept 失败");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.tcp.local_addr()
     }
 }
 
