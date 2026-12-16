@@ -469,6 +469,7 @@ fn parse_operation_kind(value: &str) -> Option<OperationKind> {
         "file.delete" => Op::FileDelete,
         "file.purge" => Op::FilePurge,
         "user.create" => Op::UserCreate,
+        "user.update" => Op::UserUpdate,
         "user.delete" => Op::UserDelete,
         "group.create" => Op::GroupCreate,
         "group.delete" => Op::GroupDelete,

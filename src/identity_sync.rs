@@ -13,7 +13,7 @@
 use ovonas_common::error::Problem;
 use ovonas_common::rpc::{
     IdentityEntry, IdentityOperationResult, IdentityPutParams, IdentityRemoveParams, Request,
-    RpcRequest, RpcResult,
+    RpcRequest, RpcResult, TicketUse,
 };
 
 use crate::app::AppState;
@@ -35,7 +35,14 @@ async fn call_identity(
 }
 
 /// 同步一个用户的映射；没有 host_uid/gid 时删除旧映射。
-pub async fn sync_user(state: &AppState, user: &UserRecord) -> Result<(), ApiError> {
+///
+/// `ticket` 是新映射/映射变化时必须携带的一次性授权（由用户管理 API 从
+/// `X-Ovonas-Ticket` 传入）；幂等同步（对账）可不带。
+pub async fn sync_user_with_ticket(
+    state: &AppState,
+    user: &UserRecord,
+    ticket: Option<TicketUse>,
+) -> Result<(), ApiError> {
     let (Some(uid), Some(gid)) = (user.host_uid, user.host_gid) else {
         return remove_user(state, user.id).await;
     };
@@ -45,8 +52,17 @@ pub async fn sync_user(state: &AppState, user: &UserRecord) -> Result<(), ApiErr
         gid,
         username: user.username.clone(),
     };
-    call_identity(state, RpcRequest::IdentityPut(IdentityPutParams { entry })).await?;
+    call_identity(
+        state,
+        RpcRequest::IdentityPut(IdentityPutParams { entry, ticket }),
+    )
+    .await?;
     Ok(())
+}
+
+/// 同步一个用户的映射（对账/首次引导，不带票据；Helper 会要求幂等或引导例外）。
+pub async fn sync_user(state: &AppState, user: &UserRecord) -> Result<(), ApiError> {
+    sync_user_with_ticket(state, user, None).await
 }
 
 /// 删除一个用户的映射（幂等）。

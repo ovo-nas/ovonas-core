@@ -8,13 +8,13 @@
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use ovonas_common::audit::{AuditEvent, AuditOutcome, AuditSource};
 use ovonas_common::auth::{Permission, Role, Scope};
-use ovonas_common::error::codes;
+use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{
-    ConsumeTicketParams, OperationKind, Request, RpcRequest, RpcResult, TicketToken,
-    user_delete_digest, user_delete_target,
+    ConsumeTicketParams, OperationKind, Request, RpcRequest, RpcResult, TicketToken, TicketUse,
+    user_delete_digest, user_delete_target, user_identity_digest,
 };
 use serde::Deserialize;
 
@@ -44,6 +44,32 @@ fn require_allow(auth: &AuthUser, permission: Permission) -> Result<(), ApiError
             auth.session.user.role.as_str(),
         ))
     }
+}
+
+/// 从请求头读取重新认证票据原文（客户端 `client.ts` 自动附带 `X-Ovonas-Ticket`）。
+fn raw_ticket(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-ovonas-ticket")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// 为身份映射变更构造与 entry 字段绑定的票据声明。
+fn identity_ticket(
+    raw: Option<&str>,
+    op: OperationKind,
+    username: &str,
+    uid: u32,
+    gid: u32,
+) -> Option<TicketUse> {
+    raw.map(|token| TicketUse {
+        token: TicketToken::new(token.to_owned()),
+        op,
+        target: username.to_owned(),
+        operation_digest: user_identity_digest(op, username, uid, gid),
+    })
 }
 
 fn parse_role(value: &str) -> Result<Role, ApiError> {
@@ -107,11 +133,13 @@ pub async fn list_users(
 pub async fn create_user(
     auth: AuthUser,
     State(state): State<AppState>,
+    headers: HeaderMap,
     payload: Result<Json<CreateUserRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ManagedUserView>), ApiError> {
     require_allow(&auth, Permission::UserManage)?;
     let Json(payload) =
         payload.map_err(|rejection| ApiError::validation("请求体不合法", rejection.body_text()))?;
+    let raw_ticket = raw_ticket(&headers);
 
     let role = match payload.role.as_deref() {
         Some(value) => parse_role(value)?,
@@ -133,7 +161,19 @@ pub async fn create_user(
     };
 
     let created = users::create(&state.db, new, &state.config.auth.argon2).await?;
-    if let Err(error) = identity_sync::sync_user(&state, &created).await {
+    let ticket = created
+        .host_uid
+        .zip(created.host_gid)
+        .and_then(|(uid, gid)| {
+            identity_ticket(
+                raw_ticket.as_deref(),
+                OperationKind::UserCreate,
+                &created.username,
+                uid,
+                gid,
+            )
+        });
+    if let Err(error) = identity_sync::sync_user_with_ticket(&state, &created, ticket).await {
         identity_sync::warn_sync(&created, &error);
     }
     if state.config.shares.smb_enabled
@@ -215,6 +255,7 @@ pub async fn update_user(
     auth: AuthUser,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     payload: Result<Json<UpdateUserRequest>, JsonRejection>,
 ) -> Result<Json<ManagedUserView>, ApiError> {
     require_allow(&auth, Permission::UserManage)?;
@@ -222,6 +263,23 @@ pub async fn update_user(
         payload.map_err(|rejection| ApiError::validation("请求体不合法", rejection.body_text()))?;
 
     let id = parse_user_id(&id)?;
+    let raw_ticket = raw_ticket(&headers);
+    let current = users::get(&state.db, id).await?;
+    let identity_changed = payload
+        .host_uid
+        .is_some_and(|value| Some(value) != current.host_uid)
+        || payload
+            .host_gid
+            .is_some_and(|value| Some(value) != current.host_gid);
+    if identity_changed && raw_ticket.is_none() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            Problem::new(
+                codes::REAUTH_REQUIRED,
+                "修改宿主机 UID/GID 需要重新认证票据（op=user.update）",
+            ),
+        ));
+    }
     let role = payload.role.as_deref().map(parse_role).transpose()?;
     let smb_password = payload.password.clone();
     let password_changed = payload.password.is_some();
@@ -237,8 +295,23 @@ pub async fn update_user(
     };
 
     let updated = users::update(&state.db, id, patch, &state.config.auth.argon2).await?;
-    if let Err(error) = identity_sync::sync_user(&state, &updated).await {
+    let ticket = updated
+        .host_uid
+        .zip(updated.host_gid)
+        .and_then(|(uid, gid)| {
+            identity_ticket(
+                raw_ticket.as_deref(),
+                OperationKind::UserUpdate,
+                &updated.username,
+                uid,
+                gid,
+            )
+        });
+    if let Err(error) = identity_sync::sync_user_with_ticket(&state, &updated, ticket).await {
         identity_sync::warn_sync(&updated, &error);
+        if identity_changed {
+            return Err(error);
+        }
     }
     if password_changed || role_changed || disabled_changed {
         let revoked = state.sessions.revoke_user(updated.id).await;
