@@ -414,14 +414,26 @@ impl TaskManager {
         tokio::spawn(async move { manager.worker_loop().await })
     }
 
-    /// worker 主循环：收到通知后把排队任务执行到队列为空。
+    /// worker 主循环：收到通知后并发执行排队任务。
+    ///
+    /// 不同目标的存储/文件任务互不阻塞；同一目标仍由数据库唯一索引保证互斥
+    /// （同一 target 不允许同时存在两个未结束任务）。长任务（整盘写零、大目录
+    /// 复制）因此不会阻塞其它后台任务或任务取消/进度查询。
     pub async fn worker_loop(&self) {
         loop {
             self.worker.notify.notified().await;
             loop {
-                match self.run_next_queued().await {
-                    Ok(true) => continue,
-                    Ok(false) => break,
+                match self.claim_next_queued().await {
+                    Ok(Some((task, ticket))) => {
+                        let manager = self.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = manager.execute_claimed(task, ticket).await {
+                                tracing::error!(error = %error, "任务执行出现内部错误");
+                            }
+                            manager.worker.notify.notify_one();
+                        });
+                    }
+                    Ok(None) => break,
                     Err(error) => {
                         tracing::error!(error = %error, "任务执行出现内部错误");
                         break;
@@ -434,24 +446,37 @@ impl TaskManager {
     /// 同步执行完当前所有排队任务（测试与嵌入场景用，不启动后台循环）。
     pub async fn drain(&self) -> Result<usize, ApiError> {
         let mut executed = 0usize;
-        while self.run_next_queued().await? {
+        while let Some((task, ticket)) = self.claim_next_queued().await? {
+            self.execute_claimed(task, ticket).await?;
             executed += 1;
         }
         Ok(executed)
     }
 
-    /// 取出一个 queued 任务并执行；没有可执行任务时返回 `Ok(false)`。
-    async fn run_next_queued(&self) -> Result<bool, ApiError> {
-        let Some(id) = self.next_queued_id().await? else {
-            return Ok(false);
-        };
-        // 乐观迁移：任务可能刚被用户取消，此时 `start` 返回冲突，跳过即可。
-        let task = match self.start(id).await {
-            Ok(task) => task,
-            Err(_) => return Ok(true),
-        };
+    /// 原子领取一个 queued 任务（`queued → running`）及其内存票据。
+    async fn claim_next_queued(&self) -> Result<Option<(Task, Option<TicketToken>)>, ApiError> {
+        loop {
+            let Some(id) = self.next_queued_id().await? else {
+                return Ok(None);
+            };
+            // 乐观迁移：任务可能刚被用户取消，此时 `start` 返回冲突，跳过即可。
+            match self.start(id).await {
+                Ok(task) => {
+                    let ticket = self.take_ticket(id);
+                    return Ok(Some((task, ticket)));
+                }
+                Err(_) => continue,
+            }
+        }
+    }
 
-        let ticket = self.take_ticket(id);
+    /// 执行一个已领取（running）的任务并写终态/审计。
+    async fn execute_claimed(
+        &self,
+        task: Task,
+        ticket: Option<TicketToken>,
+    ) -> Result<(), ApiError> {
+        let id = task.id;
         let outcome = self.worker.runner.run(&task, ticket.as_ref()).await;
 
         match outcome {
@@ -474,7 +499,7 @@ impl TaskManager {
                     .await;
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     async fn next_queued_id(&self) -> Result<Option<TaskId>, ApiError> {

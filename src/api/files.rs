@@ -16,6 +16,7 @@ use ovonas_common::audit::{AuditEvent, AuditOutcome, AuditSource};
 use ovonas_common::auth::Permission;
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::ids::PoolId;
+use ovonas_common::ids::UserId;
 use ovonas_common::rpc::{
     FILE_CHUNK_MAX, FileDeleteParams, FileDeleteResult, FileEntry, FileIdentity, FileListParams,
     FileListResult, FileMkdirParams, FileOperationResult, FileReadChunkParams, FileReadCloseParams,
@@ -23,11 +24,15 @@ use ovonas_common::rpc::{
     FileWriteOpenParams, OperationKind, Request, RpcRequest, RpcResult, TicketToken, TicketUse,
     decode_file_chunk, file_delete_digest, file_target,
 };
+use ovonas_common::task::Task;
 use serde::Deserialize;
+use serde_json::json;
 
 use crate::api::auth::AuthUser;
+use crate::api::dto::TaskAccepted;
 use crate::app::AppState;
 use crate::error::ApiError;
+use crate::storage::{FileTaskPayload, file_kind};
 
 /// 一次性票据与客户端摘要头（与 storage 的契约一致）。
 const TICKET_HEADER: &str = "x-ovonas-ticket";
@@ -579,4 +584,90 @@ mod tests {
         assert_eq!(percent_encode("a b.txt"), "a%20b.txt");
         assert_eq!(percent_encode("中文.txt"), "%E4%B8%AD%E6%96%87.txt");
     }
+}
+
+/// `POST /storage/pools/{id}/files/tasks`：后台复制/移动。
+#[derive(Debug, Deserialize)]
+pub struct FileTaskRequest {
+    /// `copy` / `move`。
+    pub operation: String,
+    pub source: String,
+    #[serde(default)]
+    pub destination: Option<String>,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+pub async fn create_file_task(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(pool_id): Path<String>,
+    Json(request): Json<FileTaskRequest>,
+) -> Result<(StatusCode, Json<TaskAccepted>), ApiError> {
+    auth.require(Permission::FileWrite)?;
+    let pool = load_pool(&state, &pool_id).await?;
+    let _ = load_identity(&state, &auth).await?;
+    let operation = request.operation.trim().to_ascii_lowercase();
+    let move_source = match operation.as_str() {
+        "copy" => false,
+        "move" => true,
+        _ => {
+            return Err(ApiError::validation(
+                "operation 只能是 copy 或 move",
+                operation,
+            ));
+        }
+    };
+    let source = normalize_path(&request.source)?;
+    if source.is_empty() {
+        return Err(ApiError::validation("source 不能为空", "source"));
+    }
+    let destination = normalize_path(
+        request
+            .destination
+            .as_deref()
+            .ok_or_else(|| ApiError::validation("缺少 destination", "destination"))?,
+    )?;
+    if destination.is_empty() {
+        return Err(ApiError::validation("destination 不能为空", "destination"));
+    }
+    let payload = FileTaskPayload {
+        pool_id: pool.id.to_string(),
+        source: source.clone(),
+        destination: destination.clone(),
+        overwrite: request.overwrite,
+        move_source,
+        user_id: auth.session.user.id,
+    };
+    let task_kind = if move_source {
+        file_kind::MOVE
+    } else {
+        file_kind::COPY
+    };
+    let task = Task::new(task_kind, json!(payload))
+        .with_target(format!("file:{}:{destination}", pool.id))
+        .with_owner(UserId::new(auth.session.user.id));
+    let created = state.tasks.enqueue(&task, None).await?;
+    state
+        .audit
+        .record_lossy(
+            &AuditEvent::new(AuditSource::Core, auth.actor(), "file.task.create")
+                .with_target(format!("{}:{destination}", pool.id))
+                .with_outcome(AuditOutcome::Success)
+                .with_detail(json!({
+                    "task_id": created.id.to_string(),
+                    "operation": operation,
+                    "source": source,
+                    "destination": destination,
+                    "pool": pool.id.to_string(),
+                })),
+        )
+        .await;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(TaskAccepted {
+            task_id: created.id.to_string(),
+            status: created.status.as_str().to_owned(),
+        }),
+    ))
 }

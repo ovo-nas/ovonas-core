@@ -92,11 +92,19 @@ pub fn router() -> Router<AppState> {
             "/storage/pools/{id}/files/content",
             get(files::download_file),
         )
+        .route(
+            "/storage/pools/{id}/files/tasks",
+            post(files::create_file_task),
+        )
         .route("/storage/pools/{id}/dirs", post(files::create_directory))
         .route("/storage/devices", get(storage::list_devices))
         .route(
             "/storage/devices/{stable_id}/wipe",
             post(storage::wipe_device),
+        )
+        .route(
+            "/storage/devices/{stable_id}/partition",
+            post(storage::partition_device),
         )
         .route("/storage/pools/plan", post(storage::plan_pool))
         .route(

@@ -3,6 +3,8 @@
 //! 所有方法都只通过 Helper RPC 执行；Core 不直接 `std::fs` 碰用户数据。
 //! 身份以 `user_id` 为准，Helper 会用自己的映射表覆盖/校验 uid/gid。
 
+use std::sync::Arc;
+
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{
     FILE_CHUNK_MAX, FileEntry, FileIdentity, FileListParams, FileListResult, FileMkdirParams,
@@ -12,13 +14,17 @@ use ovonas_common::rpc::{
     encode_file_chunk,
 };
 
+use ovonas_rpc::HelperClient;
+use sqlx::SqlitePool;
+
 use crate::app::AppState;
 use crate::error::ApiError;
+use crate::storage::StorageRepository;
 
 /// 固定到“某个用户 + 某个池”的文件访问器。
 #[derive(Debug, Clone)]
 pub struct FileAccess {
-    state: AppState,
+    helper: Arc<HelperClient>,
     identity: FileIdentity,
     pool_id: String,
     mount_path: String,
@@ -35,18 +41,35 @@ pub struct ReadHandle {
 }
 
 impl FileAccess {
-    /// 加载用户身份与池记录。
+    /// 加载用户身份与池记录（使用完整 AppState）。
     pub async fn for_user(state: &AppState, user_id: i64, pool_id: &str) -> Result<Self, ApiError> {
+        Self::for_user_parts(
+            state.helper.clone(),
+            state.storage.clone(),
+            state.db.clone(),
+            user_id,
+            pool_id,
+        )
+        .await
+    }
+
+    /// 用独立组件构造（任务执行器没有完整 AppState 时使用）。
+    pub async fn for_user_parts(
+        helper: Arc<HelperClient>,
+        storage: StorageRepository,
+        db: SqlitePool,
+        user_id: i64,
+        pool_id: &str,
+    ) -> Result<Self, ApiError> {
         let pool =
-            state
-                .storage
+            storage
                 .get(pool_id.parse().map_err(|_| {
                     ApiError::validation("pool_id 不是合法 UUID", pool_id.to_owned())
                 })?)
                 .await?;
-        let identity = load_identity(state, user_id).await?;
+        let identity = load_identity_db(&db, user_id).await?;
         Ok(Self {
-            state: state.clone(),
+            helper,
             identity,
             pool_id: pool.id.to_string(),
             mount_path: pool.mount_path,
@@ -83,7 +106,7 @@ impl FileAccess {
     }
 
     async fn call(&self, request: RpcRequest) -> Result<FileOperationResult, ApiError> {
-        match self.state.helper.call(&Request::new(request)).await {
+        match self.helper.call(&Request::new(request)).await {
             Ok(RpcResult::File(result)) => Ok(result),
             Ok(other) => Err(ApiError::internal(format!(
                 "Helper 返回了非文件结果：{other:?}"
@@ -109,6 +132,33 @@ impl FileAccess {
             FileOperationResult::Listing(listing) => Ok(listing),
             _ => Err(ApiError::internal("Helper 返回了错误的目录结果")),
         }
+    }
+
+    /// 分页读取目录全部条目（最多 10 万条，防止异常目录拖垮任务）。
+    pub async fn list_all(&self, path: &str) -> Result<Vec<FileEntry>, ApiError> {
+        let mut entries = Vec::new();
+        let mut offset = 0u32;
+        for _ in 0..200 {
+            let result = self
+                .call(RpcRequest::FileList(FileListParams {
+                    pool_id: self.pool_id.clone(),
+                    mount_path: self.mount_path.clone(),
+                    path: self.full(path),
+                    offset,
+                    limit: Some(5000),
+                    identity: self.identity.clone(),
+                }))
+                .await?;
+            let FileOperationResult::Listing(listing) = result else {
+                return Err(ApiError::internal("Helper 返回了错误的目录结果"));
+            };
+            entries.extend(listing.entries);
+            match listing.next_offset {
+                Some(next) if next > offset => offset = next,
+                _ => break,
+            }
+        }
+        Ok(entries)
     }
 
     /// 读取元数据。
@@ -349,12 +399,17 @@ impl FileAccess {
 
 /// 按 ovoNAS 用户 id 读取宿主机身份映射（Core 侧的视图；Helper 仍会校验）。
 pub async fn load_identity(state: &AppState, user_id: i64) -> Result<FileIdentity, ApiError> {
+    load_identity_db(&state.db, user_id).await
+}
+
+/// 从数据库读取用户身份映射（供任务执行器复用）。
+pub async fn load_identity_db(db: &SqlitePool, user_id: i64) -> Result<FileIdentity, ApiError> {
     use sqlx::Row;
     let row = sqlx::query(
         "SELECT username, host_uid, host_gid FROM users WHERE id = ?1 AND disabled = 0",
     )
     .bind(user_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(db)
     .await
     .map_err(ApiError::from)?
     .ok_or_else(|| {
@@ -374,7 +429,7 @@ pub async fn load_identity(state: &AppState, user_id: i64) -> Result<FileIdentit
          WHERE m.user_id = ?1 ORDER BY g.gid",
     )
     .bind(user_id)
-    .fetch_all(&state.db)
+    .fetch_all(db)
     .await
     .map_err(ApiError::from)?;
     Ok(FileIdentity {

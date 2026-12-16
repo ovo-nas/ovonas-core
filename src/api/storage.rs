@@ -1054,15 +1054,8 @@ pub async fn wipe_device(
             stable_id.clone(),
         )
     })?;
-    let level = WipeLevel::from_arg(&payload.level)
+    let _level = WipeLevel::from_arg(&payload.level)
         .map_err(|error| ApiError::from_problem(Problem::new(error.code(), error.to_string())))?;
-    if level.is_high_risk() {
-        return Err(ApiError::from_problem(Problem::new(
-            codes::STORAGE_UNSUPPORTED,
-            "完全清零（full_zero）尚未启用：Helper 白名单不含 dd",
-        )));
-    }
-
     let target = device.as_path();
     let digest = storage_wipe_digest(&target, &payload.level);
     verify_declared_digest(payload.operation_digest.as_deref(), &digest, &target)?;
@@ -1097,6 +1090,81 @@ pub async fn wipe_device(
         ticket,
         "storage.disk.wipe",
         json!({ "device": target, "level": payload.level, "digest": digest }),
+    )
+    .await
+}
+
+/// `POST /api/v1/storage/devices/{stable_id}/partition`
+///
+/// 从零创建 GPT 分区表与单个 Linux 数据分区（整盘操作，高危）。
+#[utoipa::path(
+    post,
+    path = "/api/v1/storage/devices/{stable_id}/partition",
+    tag = "storage",
+    params(("stable_id" = String, Path, description = "URL 编码的设备稳定标识")),
+    request_body = crate::api::dto::StoragePartitionRequest,
+    responses(
+        (status = 202, description = "分区任务已入队", body = TaskAccepted),
+        (status = 400, description = "设备标识不合法", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 401, description = "未认证", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "需要 Administrator / 票据无效", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "设备属于现有存储池", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+pub async fn partition_device(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(stable_id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<crate::api::dto::StoragePartitionRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<TaskAccepted>), ApiError> {
+    auth.require(Permission::StorageDestructive)?;
+    let Json(payload) =
+        payload.map_err(|rejection| ApiError::validation("请求体不合法", rejection.body_text()))?;
+    let device = StorageDeviceId::from_path(&stable_id).ok_or_else(|| {
+        ApiError::validation(
+            "设备必须是稳定标识（/dev/disk/by-id/...），禁止 /dev/sdX",
+            stable_id.clone(),
+        )
+    })?;
+
+    let target = device.as_path();
+    let digest = ovonas_common::rpc::storage_partition_digest(&target);
+    verify_declared_digest(payload.operation_digest.as_deref(), &digest, &target)?;
+    let ticket = require_ticket(
+        payload.ticket.as_ref(),
+        &headers,
+        OperationKind::StorageDiskPartition,
+    )?;
+    for pool in state.storage.list().await? {
+        if pool.members.iter().any(|member| {
+            member.stable_id == target || member.stable_id.starts_with(&format!("{target}-part"))
+        }) {
+            return Err(ApiError::conflict(
+                "设备属于现有存储池",
+                format!("{target} 是池 {}（{}）的成员", pool.name, pool.id),
+            ));
+        }
+    }
+
+    let task_payload = crate::storage::PartitionTaskPayload {
+        device: target.clone(),
+        authorization: TaskAuthorization {
+            op: OperationKind::StorageDiskPartition,
+            target: target.clone(),
+            operation_digest: digest.clone(),
+        },
+    };
+    let task = Task::new(kind::DISK_PARTITION, json!(task_payload))
+        .with_target(target.clone())
+        .with_owner(UserId::new(auth.session.user.id));
+    enqueue_task(
+        &state,
+        &auth,
+        task,
+        ticket,
+        "storage.disk.partition",
+        json!({ "device": target, "digest": digest }),
     )
     .await
 }

@@ -656,7 +656,7 @@ pub fn build_plan(
                 info.lock_reason.as_deref().unwrap_or("原因未知")
             ));
         }
-        if info.kind != "disk" {
+        if info.kind != "disk" && info.kind != "partition" {
             plan.blockers
                 .push(format!("设备 {path} 不是物理整盘（kind={}）", info.kind));
         }
@@ -949,6 +949,32 @@ pub struct WipeTaskPayload {
     pub authorization: TaskAuthorization,
 }
 
+/// 整盘分区任务载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionTaskPayload {
+    pub device: String,
+    pub authorization: TaskAuthorization,
+}
+
+/// 后台文件复制/移动任务载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTaskPayload {
+    pub pool_id: String,
+    pub source: String,
+    pub destination: String,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub move_source: bool,
+    pub user_id: i64,
+}
+
+/// 文件任务类型。
+pub mod file_kind {
+    pub const COPY: &str = "file.copy";
+    pub const MOVE: &str = "file.move";
+}
+
 /// 任务类型（与 `OperationKind::as_str` 对齐；`storage.pool.import` 单独一型）。
 pub mod kind {
     pub const POOL_CREATE: &str = "storage.pool.create";
@@ -958,6 +984,7 @@ pub mod kind {
     pub const SCRUB: &str = "storage.filesystem.check";
     pub const POOL_DESTROY: &str = "storage.pool.destroy";
     pub const DISK_WIPE: &str = "storage.disk.wipe";
+    pub const DISK_PARTITION: &str = "storage.disk.partition";
 }
 
 #[cfg(test)]

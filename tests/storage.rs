@@ -900,7 +900,7 @@ async fn scrub_requires_btrfs_and_wipe_validates_level_and_target() {
         response.raw_body
     );
 
-    // 清空：内核名被拒绝；full_zero 明确未启用；合法签名擦除入队。
+    // 清空：内核名被拒绝；full_zero 现在作为后台任务入队；合法签名擦除入队。
     let response = app
         .post_json(
             "/api/v1/storage/devices/%2Fdev%2Fsda/wipe",
@@ -921,8 +921,22 @@ async fn scrub_requires_btrfs_and_wipe_validates_level_and_target() {
             Some(&csrf),
         )
         .await;
-    assert_eq!(response.status, StatusCode::BAD_REQUEST);
-    assert_eq!(response.code(), codes::STORAGE_UNSUPPORTED);
+    assert_eq!(
+        response.status,
+        StatusCode::ACCEPTED,
+        "{}",
+        response.raw_body
+    );
+    // 清理已入队的 full_zero 任务，避免占用同一设备目标影响后续签名擦除请求。
+    let full_task = response.body["task_id"]
+        .as_str()
+        .expect("task_id")
+        .to_owned();
+    sqlx::query("DELETE FROM tasks WHERE id = ?1")
+        .bind(full_task)
+        .execute(&app.state.db)
+        .await
+        .expect("清理任务");
 
     let digest = storage_wipe_digest(DEVICE_B, "signatures");
     let response = app

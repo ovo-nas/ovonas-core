@@ -457,6 +457,7 @@ fn parse_operation_kind(value: &str) -> Option<OperationKind> {
         "storage.pool.destroy" => Op::StoragePoolDestroy,
         "storage.pool.unmount" => Op::StoragePoolUnmount,
         "storage.disk.wipe" => Op::DiskWipe,
+        "storage.disk.partition" => Op::StorageDiskPartition,
         "storage.filesystem.check" => Op::FilesystemCheck,
         "storage.btrfs.device_add" => Op::BtrfsDeviceAdd,
         "storage.btrfs.device_remove" => Op::BtrfsDeviceRemove,

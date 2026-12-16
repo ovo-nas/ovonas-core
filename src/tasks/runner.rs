@@ -8,23 +8,29 @@
 //! * 只有"创建/导入成功"这一类需要落库的副作用在这里发生，失败一律只写任务错误。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use ovonas_common::error::{Problem, codes};
+use ovonas_common::ids::TaskId;
 use ovonas_common::rpc::{
-    Request, RpcRequest, RpcResult, StorageCreatePoolParams, StorageDestroyPoolParams,
-    StorageDeviceId, StorageImportPoolParams, StorageMountParams, StorageOperationOutcome,
-    StorageScrubParams, StorageUnmountParams, StorageWipeDeviceParams, TicketToken,
+    FILE_CHUNK_MAX, Request, RpcRequest, RpcResult, StorageCreatePoolParams,
+    StorageDestroyPoolParams, StorageDeviceId, StorageImportPoolParams, StorageMountParams,
+    StorageOperationOutcome, StoragePartitionDiskParams, StorageScrubParams, StorageUnmountParams,
+    StorageWipeDeviceParams, TicketToken,
 };
-use ovonas_common::task::Task;
+use ovonas_common::task::{Task, TaskProgress};
 use ovonas_rpc::{ClientError, HelperClient};
 use ovonas_storage::filesystem::{FilesystemKind, WipeLevel};
 use ovonas_storage::pool::{PoolOrigin, PoolStatus};
 use serde_json::{Value, json};
+use sqlx::SqlitePool;
 
+use crate::file_access::FileAccess;
 use crate::storage::{
-    CreateTaskPayload, PoolMember, PoolRecord, PoolTaskPayload, StorageRepository, WipeTaskPayload,
-    filesystem_arg, kind, parse_spec,
+    CreateTaskPayload, FileTaskPayload, PartitionTaskPayload, PoolMember, PoolRecord,
+    PoolTaskPayload, StorageRepository, WipeTaskPayload, file_kind, filesystem_arg, kind,
+    parse_spec,
 };
 use crate::tasks::{TaskFuture, TaskRunner};
 
@@ -33,12 +39,17 @@ use crate::tasks::{TaskFuture, TaskRunner};
 pub struct StorageTaskRunner {
     helper: Arc<HelperClient>,
     storage: StorageRepository,
+    db: SqlitePool,
 }
 
 impl StorageTaskRunner {
     #[must_use]
-    pub fn new(helper: Arc<HelperClient>, storage: StorageRepository) -> Self {
-        Self { helper, storage }
+    pub fn new(helper: Arc<HelperClient>, storage: StorageRepository, db: SqlitePool) -> Self {
+        Self {
+            helper,
+            storage,
+            db,
+        }
     }
 
     async fn execute(
@@ -46,6 +57,10 @@ impl StorageTaskRunner {
         task: &Task,
         ticket: Option<&TicketToken>,
     ) -> Result<Option<Value>, Problem> {
+        // 文件复制/移动任务不需要一次性授权（权限由 API 的 FileWrite 校验）。
+        if matches!(task.kind.as_str(), file_kind::COPY | file_kind::MOVE) {
+            return self.file_transfer(task).await;
+        }
         let Some(token) = ticket else {
             return Err(Problem::new(
                 codes::REAUTH_REQUIRED,
@@ -61,6 +76,7 @@ impl StorageTaskRunner {
             kind::SCRUB => self.pool_action(task, token, PoolAction::Scrub).await,
             kind::POOL_DESTROY => self.pool_action(task, token, PoolAction::Destroy).await,
             kind::DISK_WIPE => self.wipe(task, token).await,
+            kind::DISK_PARTITION => self.partition(task, token).await,
             other => Err(Problem::new(
                 codes::VALIDATION,
                 format!("不支持的任务类型：{other}"),
@@ -234,12 +250,6 @@ impl StorageTaskRunner {
         // 只校验级别；原样字符串仍用于授权摘要比对。
         let level = WipeLevel::from_arg(&payload.level)
             .map_err(|error| Problem::new(error.code(), error.to_string()))?;
-        if level.is_high_risk() {
-            return Err(Problem::new(
-                codes::STORAGE_UNSUPPORTED,
-                "完全清零（full_zero）尚未启用：Helper 白名单不含 dd",
-            ));
-        }
         let device = StorageDeviceId::from_path(&payload.device).ok_or_else(|| {
             Problem::new(codes::VALIDATION, "设备标识不是稳定标识")
                 .with_detail(payload.device.clone())
@@ -249,7 +259,17 @@ impl StorageTaskRunner {
             device,
             level: payload.level.clone(),
         });
-        let outcome = self.call(request).await?;
+        let timeout = (level == WipeLevel::FullZero).then(|| Duration::from_secs(24 * 3600));
+        if level == WipeLevel::FullZero {
+            self.update_progress(
+                task.id,
+                "zeroing",
+                "整盘写零中；耗时随容量增长，请等待任务完成".to_owned(),
+                None,
+            )
+            .await;
+        }
+        let outcome = self.call_with_timeout(request, timeout).await?;
         Ok(Some(json!({
             "device": payload.device,
             "level": payload.level,
@@ -259,11 +279,238 @@ impl StorageTaskRunner {
         })))
     }
 
+    async fn partition(&self, task: &Task, token: &TicketToken) -> Result<Option<Value>, Problem> {
+        let payload: PartitionTaskPayload = decode(task)?;
+        let device = StorageDeviceId::from_path(&payload.device).ok_or_else(|| {
+            Problem::new(codes::VALIDATION, "设备标识不是稳定标识")
+                .with_detail(payload.device.clone())
+        })?;
+        let request = RpcRequest::StorageDiskPartition(StoragePartitionDiskParams {
+            ticket: payload.authorization.ticket_use(token.clone()),
+            device,
+        });
+        let outcome = self.call(request).await?;
+        Ok(Some(json!({
+            "device": payload.device,
+            "operation": outcome.operation,
+            "plan_digest": outcome.plan_digest,
+            "steps": outcome.steps.len(),
+        })))
+    }
+
+    async fn file_transfer(&self, task: &Task) -> Result<Option<Value>, Problem> {
+        let payload: FileTaskPayload = decode(task)?;
+        let source = normalize_file_path(&payload.source)?;
+        let destination = normalize_file_path(&payload.destination)?;
+        if source == destination || destination.starts_with(&format!("{source}/")) {
+            return Err(Problem::new(
+                codes::VALIDATION,
+                "目标路径不能是源路径本身或位于源目录内部",
+            ));
+        }
+        let is_move = task.kind == file_kind::MOVE;
+        let access = FileAccess::for_user_parts(
+            self.helper.clone(),
+            self.storage.clone(),
+            self.db.clone(),
+            payload.user_id,
+            &payload.pool_id,
+        )
+        .await
+        .map_err(|error| error.into_problem())?;
+
+        let mut stack = vec![(source.clone(), destination.clone())];
+        let mut files = 0u64;
+        let mut bytes = 0u64;
+        let mut processed = 0u64;
+
+        while let Some((src, dst)) = stack.pop() {
+            let entry = access
+                .stat(&src)
+                .await
+                .map_err(|error| error.into_problem())?;
+            match entry.kind.as_str() {
+                "directory" => {
+                    if file_exists(&access, &dst)
+                        .await
+                        .map_err(|e| e.into_problem())?
+                    {
+                        if !payload.overwrite {
+                            return Err(Problem::new(
+                                codes::FILE_CONFLICT,
+                                "目标目录已存在；如需合并请显式允许覆盖",
+                            ));
+                        }
+                        let existing = access.stat(&dst).await.map_err(|e| e.into_problem())?;
+                        if existing.kind != "directory" {
+                            return Err(Problem::new(codes::FILE_CONFLICT, "目标已存在且不是目录"));
+                        }
+                    } else {
+                        let (parent, name) = split_relative(&dst)?;
+                        access
+                            .mkdir(&parent, &name)
+                            .await
+                            .map_err(|error| error.into_problem())?;
+                        files += 1;
+                    }
+                    let mut children = access
+                        .list_all(&src)
+                        .await
+                        .map_err(|error| error.into_problem())?;
+                    children.sort_by(|left, right| left.name.cmp(&right.name));
+                    for child in children.into_iter().rev() {
+                        if child.kind == "symlink" {
+                            return Err(Problem::new(
+                                codes::FILE_PATH_INVALID,
+                                "后台复制不跟随符号链接",
+                            )
+                            .with_detail(format!("{src}/{}", child.name)));
+                        }
+                        stack.push((
+                            join_relative(&src, &child.name),
+                            join_relative(&dst, &child.name),
+                        ));
+                    }
+                }
+                "file" => {
+                    let dst_exists = file_exists(&access, &dst)
+                        .await
+                        .map_err(|e| e.into_problem())?;
+                    if dst_exists && !payload.overwrite {
+                        return Err(Problem::new(
+                            codes::FILE_CONFLICT,
+                            "目标文件已存在；如需覆盖请显式允许",
+                        )
+                        .with_detail(dst.clone()));
+                    }
+                    let (parent, name) = split_relative(&dst)?;
+                    if !parent.is_empty()
+                        && !file_exists(&access, &parent)
+                            .await
+                            .map_err(|e| e.into_problem())?
+                    {
+                        return Err(Problem::new(codes::FILE_NOT_FOUND, "目标父目录不存在")
+                            .with_detail(parent));
+                    }
+                    let _ = name;
+                    let read = access
+                        .open_read(&src)
+                        .await
+                        .map_err(|error| error.into_problem())?;
+                    let session = match access.open_write(&dst, payload.overwrite).await {
+                        Ok(session) => session,
+                        Err(error) => {
+                            let _ = access.close_read(&read).await;
+                            return Err(error.into_problem());
+                        }
+                    };
+                    let mut offset = 0u64;
+                    while offset < read.size {
+                        let len = (read.size - offset).min(u64::from(FILE_CHUNK_MAX)) as u32;
+                        let (chunk, eof) = match access.read_chunk(&read, offset, len).await {
+                            Ok(value) => value,
+                            Err(error) => {
+                                access.abort_write(&session).await;
+                                let _ = access.close_read(&read).await;
+                                return Err(error.into_problem());
+                            }
+                        };
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        if let Err(error) = access.write_chunk(&session, offset, &chunk).await {
+                            access.abort_write(&session).await;
+                            let _ = access.close_read(&read).await;
+                            return Err(error.into_problem());
+                        }
+                        offset += chunk.len() as u64;
+                        if eof {
+                            break;
+                        }
+                    }
+                    if let Err(error) = access.close_write(&session).await {
+                        access.abort_write(&session).await;
+                        let _ = access.close_read(&read).await;
+                        return Err(error.into_problem());
+                    }
+                    let _ = access.close_read(&read).await;
+                    files += 1;
+                    bytes += offset;
+                }
+                other => {
+                    return Err(Problem::new(
+                        codes::FILE_PATH_INVALID,
+                        "后台文件操作只支持普通文件与目录",
+                    )
+                    .with_detail(format!("{src} 的类型是 {other}")));
+                }
+            }
+            processed += 1;
+            if processed % 16 == 0 {
+                self.update_progress(
+                    task.id,
+                    "copying",
+                    format!("已处理 {processed} 项（{files} 文件/目录，{bytes} 字节）"),
+                    None,
+                )
+                .await;
+            }
+        }
+
+        if is_move {
+            access
+                .trash(&source)
+                .await
+                .map_err(|error| error.into_problem())?;
+        }
+
+        Ok(Some(json!({
+            "operation": task.kind,
+            "source": source,
+            "destination": destination,
+            "entries": files,
+            "bytes": bytes,
+            "moved": is_move,
+        })))
+    }
+
+    async fn update_progress(&self, id: TaskId, stage: &str, message: String, percent: Option<u8>) {
+        let progress = TaskProgress {
+            percent,
+            message: Some(message),
+            stage: Some(stage.to_owned()),
+        };
+        let Ok(text) = serde_json::to_string(&progress) else {
+            return;
+        };
+        let _ = sqlx::query(
+            "UPDATE tasks SET progress = ?1, updated_at = ?2 \
+             WHERE id = ?3 AND status = 'running'",
+        )
+        .bind(text)
+        .bind(Utc::now().to_rfc3339())
+        .bind(id.to_string())
+        .execute(&self.db)
+        .await;
+    }
+
     /// 调用 Helper，并把各种失败统一成结构化 `Problem`。
     async fn call(&self, request: RpcRequest) -> Result<StorageOperationOutcome, Problem> {
+        self.call_with_timeout(request, None).await
+    }
+
+    async fn call_with_timeout(
+        &self,
+        request: RpcRequest,
+        timeout: Option<Duration>,
+    ) -> Result<StorageOperationOutcome, Problem> {
         let request = Request::new(request);
         let method = request.body.method();
-        match self.helper.call(&request).await {
+        let response = match timeout {
+            Some(timeout) => self.helper.call_with_timeout(&request, timeout).await,
+            None => self.helper.call(&request).await,
+        };
+        match response {
             Ok(RpcResult::StorageOperation(outcome)) => Ok(outcome),
             Ok(RpcResult::Denied(problem)) => Err(problem),
             Ok(other) => Err(Problem::new(
@@ -276,6 +523,48 @@ impl StorageTaskRunner {
             ))),
             Err(error) => Err(client_error(&error)),
         }
+    }
+}
+
+async fn file_exists(access: &FileAccess, path: &str) -> Result<bool, crate::error::ApiError> {
+    match access.stat(path).await {
+        Ok(_) => Ok(true),
+        Err(error) if error.problem().code == codes::FILE_NOT_FOUND => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn normalize_file_path(value: &str) -> Result<String, Problem> {
+    let path = value.trim().trim_matches('/');
+    if path.is_empty() || path.contains('\0') {
+        return Err(Problem::new(codes::VALIDATION, "文件路径不能为空"));
+    }
+    if path
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(
+            Problem::new(codes::VALIDATION, "文件路径包含非法组件").with_detail(path.to_owned())
+        );
+    }
+    Ok(path.to_owned())
+}
+
+fn split_relative(path: &str) -> Result<(String, String), Problem> {
+    let (parent, name) = path
+        .rsplit_once('/')
+        .map_or(("", path), |(parent, name)| (parent, name));
+    if name.is_empty() {
+        return Err(Problem::new(codes::VALIDATION, "目标路径缺少名称"));
+    }
+    Ok((parent.to_owned(), name.to_owned()))
+}
+
+fn join_relative(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent}/{name}")
     }
 }
 
@@ -325,4 +614,7 @@ const SUPPORTED_KINDS: &[&str] = &[
     kind::SCRUB,
     kind::POOL_DESTROY,
     kind::DISK_WIPE,
+    kind::DISK_PARTITION,
+    file_kind::COPY,
+    file_kind::MOVE,
 ];

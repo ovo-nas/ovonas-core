@@ -980,6 +980,16 @@ pub struct StorageWipeRequest {
     pub operation_digest: Option<String>,
 }
 
+/// `POST /api/v1/storage/devices/{stable_id}/partition` 请求体。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StoragePartitionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = Password)]
+    pub ticket: Option<SecretString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_digest: Option<String>,
+}
+
 /// 计划里的导入建议（创建模式下若设备上已有文件系统）。
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct StorageImportSuggestion {

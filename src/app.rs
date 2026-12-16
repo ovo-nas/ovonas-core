@@ -68,7 +68,11 @@ impl AppState {
         let audit = AuditLog::with_file(db.clone(), config.logging.audit_log.clone());
         let storage = StorageRepository::new(db.clone());
         // 任务执行器注入 AppState：worker 通过 Helper 执行高危操作，并把结果写回任务表。
-        let runner = Arc::new(StorageTaskRunner::new(helper.clone(), storage.clone()));
+        let runner = Arc::new(StorageTaskRunner::new(
+            helper.clone(),
+            storage.clone(),
+            db.clone(),
+        ));
         let tasks = TaskManager::new(db.clone(), runner, audit.clone());
 
         Self {
