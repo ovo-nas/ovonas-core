@@ -21,12 +21,12 @@ use ovonas_common::rpc::{
     FILE_CHUNK_MAX, FileDeleteResult, FileEntry, FileIdentity, FileListParams, FileListResult,
     FileMkdirParams, FileOperationResult, FilePurgeBatchItem, FilePurgeBatchParams,
     FilePurgeParams, FileReadChunkParams, FileReadCloseParams, FileReadOpenParams,
-    FileTrashEmptyParams, FileTrashListParams, FileTrashListResult, FileTrashParams,
-    FileTrashPurgeParams, FileTrashRestoreParams, FileWriteAbortParams, FileWriteChunkParams,
-    FileWriteCloseParams, FileWriteOpenParams, OperationKind, Request, RpcRequest, RpcResult,
-    TicketToken, TicketUse, decode_file_chunk, file_purge_batch_digest, file_purge_batch_target,
-    file_purge_digest, file_purge_target, file_trash_empty_digest, file_trash_empty_target,
-    file_trash_purge_digest, file_trash_purge_target,
+    FileRenameParams, FileTrashEmptyParams, FileTrashListParams, FileTrashListResult,
+    FileTrashParams, FileTrashPurgeParams, FileTrashRestoreParams, FileWriteAbortParams,
+    FileWriteChunkParams, FileWriteCloseParams, FileWriteOpenParams, OperationKind, Request,
+    RpcRequest, RpcResult, TicketToken, TicketUse, decode_file_chunk, file_purge_batch_digest,
+    file_purge_batch_target, file_purge_digest, file_purge_target, file_trash_empty_digest,
+    file_trash_empty_target, file_trash_purge_digest, file_trash_purge_target,
 };
 use ovonas_common::task::Task;
 use serde::Deserialize;
@@ -756,6 +756,65 @@ async fn abort_write(state: &AppState, session_id: &str) -> Result<(), ApiError>
     )
     .await;
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RenameRequest {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// `POST /storage/pools/{id}/files/rename`：重命名或同池移动。
+pub async fn rename_file(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(pool_id): Path<String>,
+    Json(request): Json<RenameRequest>,
+) -> Result<Json<FileEntry>, ApiError> {
+    auth.require(Permission::FileWrite)?;
+    let pool = load_pool(&state, &pool_id).await?;
+    let identity = load_identity(&state, &auth).await?;
+    let from = normalize_path(&request.from)?;
+    let to = normalize_path(&request.to)?;
+    if from.is_empty() || to.is_empty() {
+        return Err(ApiError::validation("重命名需要源路径与目标路径", "path"));
+    }
+    let result = call_file(
+        &state,
+        RpcRequest::FileRename(FileRenameParams {
+            pool_id: pool.id.to_string(),
+            mount_path: pool.mount_path,
+            from: from.clone(),
+            to: to.clone(),
+            overwrite: request.overwrite,
+            identity,
+        }),
+    )
+    .await;
+    let outcome = if result.is_ok() {
+        AuditOutcome::Success
+    } else {
+        AuditOutcome::Failure
+    };
+    state
+        .audit
+        .record_lossy(
+            &AuditEvent::new(AuditSource::Core, auth.actor(), "file.rename")
+                .with_target(format!("{}:{from}", pool.id))
+                .with_outcome(outcome)
+                .with_detail(serde_json::json!({
+                    "pool": pool.id.to_string(),
+                    "from": from,
+                    "to": to,
+                })),
+        )
+        .await;
+    match result? {
+        FileOperationResult::Renamed(renamed) => Ok(Json(renamed.entry)),
+        _ => Err(ApiError::internal("Helper 返回了错误的重命名结果类型")),
+    }
 }
 
 /// `GET /storage/pools/{id}/files/content?path=`

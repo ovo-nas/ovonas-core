@@ -92,6 +92,7 @@ pub fn router() -> Router<AppState> {
             "/storage/pools/{id}/files/content",
             get(files::download_file),
         )
+        .route("/storage/pools/{id}/files/rename", post(files::rename_file))
         .route(
             "/storage/pools/{id}/files/purge",
             axum::routing::delete(files::purge_file),
