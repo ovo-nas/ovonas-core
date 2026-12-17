@@ -18,11 +18,14 @@ use ovonas_common::error::{Problem, codes};
 use ovonas_common::ids::PoolId;
 use ovonas_common::ids::UserId;
 use ovonas_common::rpc::{
-    FILE_CHUNK_MAX, FileDeleteParams, FileDeleteResult, FileEntry, FileIdentity, FileListParams,
-    FileListResult, FileMkdirParams, FileOperationResult, FileReadChunkParams, FileReadCloseParams,
-    FileReadOpenParams, FileWriteAbortParams, FileWriteChunkParams, FileWriteCloseParams,
-    FileWriteOpenParams, OperationKind, Request, RpcRequest, RpcResult, TicketToken, TicketUse,
-    decode_file_chunk, file_delete_digest, file_target,
+    FILE_CHUNK_MAX, FileDeleteResult, FileEntry, FileIdentity, FileListParams, FileListResult,
+    FileMkdirParams, FileOperationResult, FilePurgeParams, FileReadChunkParams,
+    FileReadCloseParams, FileReadOpenParams, FileTrashEmptyParams, FileTrashListParams,
+    FileTrashListResult, FileTrashParams, FileTrashPurgeParams, FileTrashRestoreParams,
+    FileWriteAbortParams, FileWriteChunkParams, FileWriteCloseParams, FileWriteOpenParams,
+    OperationKind, Request, RpcRequest, RpcResult, TicketToken, TicketUse, decode_file_chunk,
+    file_purge_digest, file_purge_target, file_trash_empty_digest, file_trash_empty_target,
+    file_trash_purge_digest, file_trash_purge_target,
 };
 use ovonas_common::task::Task;
 use serde::Deserialize;
@@ -36,7 +39,6 @@ use crate::storage::{FileTaskPayload, file_kind};
 
 /// 一次性票据与客户端摘要头（与 storage 的契约一致）。
 const TICKET_HEADER: &str = "x-ovonas-ticket";
-const DIGEST_HEADER: &str = "x-ovonas-digest";
 
 /// 文件列表查询参数。
 #[derive(Debug, Deserialize)]
@@ -160,6 +162,12 @@ fn normalize_path(raw: &str) -> Result<String, ApiError> {
             "路径不能包含 . 或 ..",
         )));
     }
+    if trimmed.split('/').any(|part| part == ".ovonas-trash") {
+        return Err(ApiError::from_problem(Problem::new(
+            codes::FORBIDDEN,
+            "回收站是内部目录，请通过回收站功能访问",
+        )));
+    }
     Ok(trimmed.trim_end_matches('/').to_owned())
 }
 
@@ -249,58 +257,24 @@ pub async fn create_directory(
     }
 }
 
-/// `DELETE /storage/pools/{id}/files?path=`
+/// `DELETE /storage/pools/{id}/files?path=`：移入回收站。
+///
+/// 普通删除可恢复，只要求登录会话 + CSRF + FileWrite + Helper UID/GID 权限校验；
+/// 永久删除在 `/files/purge` 与 `/trash` 走 `file.purge` 票据。
 pub async fn delete_file(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(pool_id): Path<String>,
     Query(query): Query<FileQuery>,
-    headers: HeaderMap,
 ) -> Result<Json<FileDeleteResult>, ApiError> {
     auth.require(Permission::FileWrite)?;
     let pool = load_pool(&state, &pool_id).await?;
     let identity = load_identity(&state, &auth).await?;
     let path = require_path(&query)?;
 
-    let ticket = headers
-        .get(TICKET_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            ApiError::from_problem(
-                Problem::new(codes::REAUTH_REQUIRED, "缺少二次认证票据").with_detail(format!(
-                    "先调用 POST /api/v1/auth/reauth（op={}）",
-                    OperationKind::FileDelete.as_str()
-                )),
-            )
-        })?;
-
-    let target = file_target(&pool.id.to_string(), &path);
-    let digest = file_delete_digest(&pool.id.to_string(), &path);
-    if let Some(declared) = headers
-        .get(DIGEST_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        if declared != digest {
-            return Err(ApiError::from_problem(
-                Problem::new(codes::VALIDATION, "客户端摘要与 Core 计算结果不一致")
-                    .with_detail(format!("声明 {declared}，期望 {digest}")),
-            ));
-        }
-    }
-
     let result = call_file(
         &state,
-        RpcRequest::FileDelete(FileDeleteParams {
-            ticket: TicketUse {
-                token: TicketToken::new(ticket.to_owned()),
-                op: OperationKind::FileDelete,
-                target: target.clone(),
-                operation_digest: digest,
-            },
+        RpcRequest::FileTrash(FileTrashParams {
             pool_id: pool.id.to_string(),
             mount_path: pool.mount_path,
             path: path.clone(),
@@ -318,7 +292,7 @@ pub async fn delete_file(
         .audit
         .record_lossy(
             &AuditEvent::new(AuditSource::Core, auth.actor(), "file.delete")
-                .with_target(target)
+                .with_target(format!("{}:{path}", pool.id))
                 .with_outcome(outcome)
                 .with_detail(serde_json::json!({ "pool": pool.id.to_string(), "path": path })),
         )
@@ -327,6 +301,243 @@ pub async fn delete_file(
     match result? {
         FileOperationResult::Delete(deleted) => Ok(Json(deleted)),
         _ => Err(ApiError::internal("Helper 返回了错误的删除结果类型")),
+    }
+}
+
+fn ticket_header(headers: &HeaderMap) -> Result<String, ApiError> {
+    headers
+        .get(TICKET_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ApiError::from_problem(
+                Problem::new(codes::REAUTH_REQUIRED, "缺少二次认证票据").with_detail(format!(
+                    "先调用 POST /api/v1/auth/reauth（op={}）",
+                    OperationKind::FilePurge.as_str()
+                )),
+            )
+        })
+}
+
+/// `DELETE /storage/pools/{id}/files/purge?path=`：永久删除（Shift+Delete）。
+pub async fn purge_file(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(pool_id): Path<String>,
+    Query(query): Query<FileQuery>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    auth.require(Permission::FileWrite)?;
+    let pool = load_pool(&state, &pool_id).await?;
+    let identity = load_identity(&state, &auth).await?;
+    let path = require_path(&query)?;
+    let token = ticket_header(&headers)?;
+    let target = file_purge_target(&pool.id.to_string(), &path);
+    let digest = file_purge_digest(&pool.id.to_string(), &path);
+    let ticket = TicketUse {
+        token: TicketToken::new(token),
+        op: OperationKind::FilePurge,
+        target: target.clone(),
+        operation_digest: digest.clone(),
+    };
+    let result = call_file(
+        &state,
+        RpcRequest::FilePurge(FilePurgeParams {
+            ticket,
+            pool_id: pool.id.to_string(),
+            mount_path: pool.mount_path,
+            path: path.clone(),
+            identity,
+        }),
+    )
+    .await;
+    let outcome = if result.is_ok() {
+        AuditOutcome::Success
+    } else {
+        AuditOutcome::Failure
+    };
+    state
+        .audit
+        .record_lossy(
+            &AuditEvent::new(AuditSource::Core, auth.actor(), "file.purge")
+                .with_target(target)
+                .with_outcome(outcome)
+                .with_detail(serde_json::json!({ "pool": pool.id.to_string(), "path": path })),
+        )
+        .await;
+    match result? {
+        FileOperationResult::Purged => Ok(StatusCode::NO_CONTENT),
+        _ => Err(ApiError::internal("Helper 返回了错误的永久删除结果类型")),
+    }
+}
+
+/// `GET /storage/pools/{id}/trash`：列出当前用户在指定池的回收站。
+pub async fn list_trash(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(pool_id): Path<String>,
+) -> Result<Json<FileTrashListResult>, ApiError> {
+    auth.require(Permission::FileWrite)?;
+    let pool = load_pool(&state, &pool_id).await?;
+    let identity = load_identity(&state, &auth).await?;
+    let result = call_file(
+        &state,
+        RpcRequest::FileTrashList(FileTrashListParams {
+            pool_id: pool.id.to_string(),
+            mount_path: pool.mount_path,
+            identity,
+        }),
+    )
+    .await?;
+    match result {
+        FileOperationResult::TrashListing(listing) => Ok(Json(listing)),
+        _ => Err(ApiError::internal("Helper 返回了错误的回收站列表")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TrashRestoreRequest {
+    pub trashed_name: String,
+}
+
+/// `POST /storage/pools/{id}/trash/restore`：恢复回收站条目到原路径。
+pub async fn restore_trash(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(pool_id): Path<String>,
+    Json(request): Json<TrashRestoreRequest>,
+) -> Result<Json<FileEntry>, ApiError> {
+    auth.require(Permission::FileWrite)?;
+    let pool = load_pool(&state, &pool_id).await?;
+    let identity = load_identity(&state, &auth).await?;
+    let result = call_file(
+        &state,
+        RpcRequest::FileTrashRestore(FileTrashRestoreParams {
+            pool_id: pool.id.to_string(),
+            mount_path: pool.mount_path,
+            trashed_name: request.trashed_name.clone(),
+            identity,
+        }),
+    )
+    .await;
+    let outcome = if result.is_ok() {
+        AuditOutcome::Success
+    } else {
+        AuditOutcome::Failure
+    };
+    state
+        .audit
+        .record_lossy(
+            &AuditEvent::new(AuditSource::Core, auth.actor(), "file.trash.restore")
+                .with_target(format!("{}:{}", pool.id, request.trashed_name))
+                .with_outcome(outcome),
+        )
+        .await;
+    match result? {
+        FileOperationResult::Restored(restored) => Ok(Json(restored.entry)),
+        _ => Err(ApiError::internal("Helper 返回了错误的恢复结果类型")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TrashQuery {
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// `DELETE /storage/pools/{id}/trash?name=`：永久删除单条；不带 `name` 清空当前用户回收站。
+pub async fn purge_trash(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(pool_id): Path<String>,
+    Query(query): Query<TrashQuery>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require(Permission::FileWrite)?;
+    let pool = load_pool(&state, &pool_id).await?;
+    let identity = load_identity(&state, &auth).await?;
+    let token = ticket_header(&headers)?;
+
+    if let Some(name) = query
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        let target = file_trash_purge_target(&pool.id.to_string(), name);
+        let digest = file_trash_purge_digest(&pool.id.to_string(), name);
+        let ticket = TicketUse {
+            token: TicketToken::new(token),
+            op: OperationKind::FilePurge,
+            target: target.clone(),
+            operation_digest: digest,
+        };
+        let result = call_file(
+            &state,
+            RpcRequest::FileTrashPurge(FileTrashPurgeParams {
+                ticket,
+                pool_id: pool.id.to_string(),
+                mount_path: pool.mount_path,
+                trashed_name: name.to_owned(),
+                identity,
+            }),
+        )
+        .await;
+        let outcome = if result.is_ok() {
+            AuditOutcome::Success
+        } else {
+            AuditOutcome::Failure
+        };
+        state
+            .audit
+            .record_lossy(
+                &AuditEvent::new(AuditSource::Core, auth.actor(), "file.trash.purge")
+                    .with_target(target)
+                    .with_outcome(outcome),
+            )
+            .await;
+        match result? {
+            FileOperationResult::Purged => Ok(Json(json!({ "count": 1 }))),
+            _ => Err(ApiError::internal("Helper 返回了错误的永久删除结果类型")),
+        }
+    } else {
+        let target = file_trash_empty_target(&pool.id.to_string());
+        let digest = file_trash_empty_digest(&pool.id.to_string());
+        let ticket = TicketUse {
+            token: TicketToken::new(token),
+            op: OperationKind::FilePurge,
+            target: target.clone(),
+            operation_digest: digest,
+        };
+        let result = call_file(
+            &state,
+            RpcRequest::FileTrashEmpty(FileTrashEmptyParams {
+                ticket,
+                pool_id: pool.id.to_string(),
+                mount_path: pool.mount_path,
+                identity,
+            }),
+        )
+        .await;
+        let outcome = if result.is_ok() {
+            AuditOutcome::Success
+        } else {
+            AuditOutcome::Failure
+        };
+        state
+            .audit
+            .record_lossy(
+                &AuditEvent::new(AuditSource::Core, auth.actor(), "file.trash.empty")
+                    .with_target(target)
+                    .with_outcome(outcome),
+            )
+            .await;
+        match result? {
+            FileOperationResult::TrashEmptied { count } => Ok(Json(json!({ "count": count }))),
+            _ => Err(ApiError::internal("Helper 返回了错误的清空回收站结果类型")),
+        }
     }
 }
 

@@ -93,6 +93,18 @@ pub fn router() -> Router<AppState> {
             get(files::download_file),
         )
         .route(
+            "/storage/pools/{id}/files/purge",
+            axum::routing::delete(files::purge_file),
+        )
+        .route(
+            "/storage/pools/{id}/trash",
+            get(files::list_trash).delete(files::purge_trash),
+        )
+        .route(
+            "/storage/pools/{id}/trash/restore",
+            post(files::restore_trash),
+        )
+        .route(
             "/storage/pools/{id}/files/tasks",
             post(files::create_file_task),
         )
