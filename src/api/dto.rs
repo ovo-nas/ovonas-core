@@ -292,6 +292,8 @@ impl From<&AuditEvent> for AuditEventView {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AuditEventList {
     pub items: Vec<AuditEventView>,
+    #[serde(default)]
+    pub total: i64,
 }
 
 // ---------------------------------------------------------------------------

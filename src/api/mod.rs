@@ -146,6 +146,7 @@ pub fn router() -> Router<AppState> {
         .route("/tasks/{id}/cancel", post(tasks::cancel_task))
         .route("/audit", get(audit::list_events))
         .route("/audit/events", get(audit::list_events))
+        .route("/audit/clear", post(audit::clear_events))
         .fallback(unknown_route)
 }
 

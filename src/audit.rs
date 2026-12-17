@@ -146,26 +146,34 @@ impl AuditLog {
         .await
     }
 
-    /// 带过滤的查询（P1：`GET /api/v1/audit`）。
-    ///
-    /// 只做等值过滤，不解析用户输入里的 SQL；`limit` 强制夹到 1..=500。
-    pub async fn query(&self, filter: &AuditFilter) -> Result<Vec<AuditEvent>, sqlx::Error> {
-        let mut conditions: Vec<String> = Vec::new();
-        if filter.action.is_some() {
-            conditions.push("action = ?".to_owned());
+    /// 清空 SQLite 审计表并截断 JSONL 审计文件（清空动作本身由调用方重新记录）。
+    pub async fn clear(&self) -> Result<u64, sqlx::Error> {
+        let affected = sqlx::query("DELETE FROM audit_events")
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if let (Some(file), Some(path)) = (&self.file, &self.file_path) {
+            let mut guard = match file.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = None;
+            if let Ok(handle) = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(path)
+            {
+                let _ = handle.sync_all();
+            }
         }
-        if filter.outcome.is_some() {
-            conditions.push("outcome = ?".to_owned());
-        }
-        if filter.source.is_some() {
-            conditions.push("source = ?".to_owned());
-        }
-        let where_clause = if conditions.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", conditions.join(" AND "))
-        };
+        Ok(affected)
+    }
 
+    /// 带过滤的查询（`GET /api/v1/audit`）。
+    ///
+    /// 只做参数化等值过滤 + 固定模块前缀条件，不拼接用户输入；`limit` 强制夹到 1..=500。
+    pub async fn query(&self, filter: &AuditFilter) -> Result<Vec<AuditEvent>, sqlx::Error> {
+        let where_clause = filter_where_clause(filter);
         let sql = format!(
             "SELECT id, at, source, actor_kind, actor_name, actor_uid, action, target, outcome, request_id, detail \
              FROM audit_events {where_clause} ORDER BY at DESC LIMIT ? OFFSET ?"
@@ -187,6 +195,81 @@ impl AuditLog {
         let rows = query.fetch_all(&self.pool).await?;
         rows.iter().map(decode_event).collect()
     }
+
+    /// 与 [`Self::query`] 使用相同过滤条件的总数。
+    pub async fn count(&self, filter: &AuditFilter) -> Result<i64, sqlx::Error> {
+        let where_clause = filter_where_clause(filter);
+        let sql = format!("SELECT COUNT(*) FROM audit_events {where_clause}");
+        let mut query = sqlx::query_scalar::<_, i64>(&sql);
+        if let Some(action) = &filter.action {
+            query = query.bind(action);
+        }
+        if let Some(outcome) = filter.outcome {
+            query = query.bind(outcome.as_str());
+        }
+        if let Some(source) = filter.source {
+            query = query.bind(source.as_str());
+        }
+        query.fetch_one(&self.pool).await
+    }
+}
+
+/// 审计模块固定映射：只用于固定的 SQL 前缀条件，不接受任意用户 SQL。
+pub fn is_valid_audit_module(module: &str) -> bool {
+    matches!(
+        module,
+        "auth" | "storage" | "file" | "share" | "user" | "app" | "system"
+    )
+}
+
+fn audit_module_condition(module: &str) -> Option<&'static str> {
+    match module {
+        "auth" => Some("action LIKE 'auth.%'"),
+        "storage" => Some("(action LIKE 'storage.%' OR action LIKE 'rpc.storage_%')"),
+        "file" => Some("(action LIKE 'file.%' OR action LIKE 'rpc.file_%')"),
+        "share" => Some(
+            "(action LIKE 'share.%' OR action LIKE 'rpc.smb_%' OR action LIKE 'rpc.nfs_%' \
+              OR action LIKE 'rpc.shares_%')",
+        ),
+        "user" => {
+            Some("(action LIKE 'user.%' OR action LIKE 'group.%' OR action LIKE 'rpc.identity_%')")
+        }
+        "app" => {
+            Some("(action LIKE 'app.%' OR action LIKE 'runtime.%' OR action LIKE 'rpc.runtime_%')")
+        }
+        "system" => Some(
+            "NOT (action LIKE 'auth.%' OR action LIKE 'storage.%' OR action LIKE 'rpc.storage_%' \
+              OR action LIKE 'file.%' OR action LIKE 'rpc.file_%' \
+              OR action LIKE 'share.%' OR action LIKE 'rpc.smb_%' OR action LIKE 'rpc.nfs_%' \
+              OR action LIKE 'rpc.shares_%' OR action LIKE 'user.%' OR action LIKE 'group.%' \
+              OR action LIKE 'rpc.identity_%' OR action LIKE 'app.%' OR action LIKE 'runtime.%' \
+              OR action LIKE 'rpc.runtime_%')",
+        ),
+        _ => None,
+    }
+}
+
+fn filter_where_clause(filter: &AuditFilter) -> String {
+    let mut conditions: Vec<String> = Vec::new();
+    if filter.action.is_some() {
+        conditions.push("action = ?".to_owned());
+    }
+    if filter.outcome.is_some() {
+        conditions.push("outcome = ?".to_owned());
+    }
+    if filter.source.is_some() {
+        conditions.push("source = ?".to_owned());
+    }
+    if let Some(module) = &filter.module {
+        if let Some(condition) = audit_module_condition(module) {
+            conditions.push(condition.to_owned());
+        }
+    }
+    if conditions.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", conditions.join(" AND "))
+    }
 }
 
 /// 审计查询条件。
@@ -199,6 +282,8 @@ pub struct AuditFilter {
     pub action: Option<String>,
     pub outcome: Option<AuditOutcome>,
     pub source: Option<AuditSource>,
+    /// 固定模块：auth / storage / file / share / user / app / system。
+    pub module: Option<String>,
 }
 
 fn decode_event(row: &sqlx::sqlite::SqliteRow) -> Result<AuditEvent, sqlx::Error> {
