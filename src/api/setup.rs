@@ -66,6 +66,7 @@ pub async fn create_admin(
         ));
     }
 
+    let smb_password = payload.password.clone();
     let new_user = NewUser {
         username: payload.username.trim().to_owned(),
         display_name: payload
@@ -82,6 +83,11 @@ pub async fn create_admin(
     let created = users::create(&state.db, new_user, &state.config.auth.argon2).await?;
     if let Err(error) = crate::identity_sync::sync_user(&state, &created).await {
         crate::identity_sync::warn_sync(&created, &error);
+    }
+    if state.config.shares.smb_enabled
+        && let Err(error) = crate::smb::set_password(&state, created.id, smb_password).await
+    {
+        tracing::warn!(user_id = created.id, %error, "同步 Samba 密码失败");
     }
 
     state
