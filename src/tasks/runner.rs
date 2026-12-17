@@ -506,7 +506,7 @@ impl StorageTaskRunner {
 
         if is_move {
             source_access
-                .trash(&source)
+                .move_cleanup(&source)
                 .await
                 .map_err(|error| error.into_problem())?;
         }

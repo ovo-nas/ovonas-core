@@ -8,10 +8,10 @@ use std::sync::Arc;
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{
     FILE_CHUNK_MAX, FileEntry, FileIdentity, FileListParams, FileListResult, FileMkdirParams,
-    FileOperationResult, FileReadChunkParams, FileReadCloseParams, FileReadOpenParams,
-    FileRenameParams, FileTrashParams, FileWriteAbortParams, FileWriteChunkParams,
-    FileWriteCloseParams, FileWriteOpenParams, Request, RpcRequest, RpcResult, decode_file_chunk,
-    encode_file_chunk,
+    FileMoveCleanupParams, FileOperationResult, FileReadChunkParams, FileReadCloseParams,
+    FileReadOpenParams, FileRenameParams, FileTrashParams, FileWriteAbortParams,
+    FileWriteChunkParams, FileWriteCloseParams, FileWriteOpenParams, Request, RpcRequest,
+    RpcResult, decode_file_chunk, encode_file_chunk,
 };
 
 use ovonas_rpc::HelperClient;
@@ -207,6 +207,22 @@ impl FileAccess {
         match result {
             FileOperationResult::Delete(_) => Ok(()),
             _ => Err(ApiError::internal("Helper 返回了错误的删除结果")),
+        }
+    }
+
+    /// 后台移动任务成功复制后的源清理（直接移除，不进入回收站）。
+    pub async fn move_cleanup(&self, path: &str) -> Result<(), ApiError> {
+        let result = self
+            .call(RpcRequest::FileMoveCleanup(FileMoveCleanupParams {
+                pool_id: self.pool_id.clone(),
+                mount_path: self.mount_path.clone(),
+                path: self.full(path),
+                identity: self.identity.clone(),
+            }))
+            .await?;
+        match result {
+            FileOperationResult::Purged => Ok(()),
+            _ => Err(ApiError::internal("Helper 返回了错误的移动清理结果")),
         }
     }
 
