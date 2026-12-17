@@ -19,11 +19,12 @@ use ovonas_common::ids::PoolId;
 use ovonas_common::ids::UserId;
 use ovonas_common::rpc::{
     FILE_CHUNK_MAX, FileDeleteResult, FileEntry, FileIdentity, FileListParams, FileListResult,
-    FileMkdirParams, FileOperationResult, FilePurgeParams, FileReadChunkParams,
-    FileReadCloseParams, FileReadOpenParams, FileTrashEmptyParams, FileTrashListParams,
-    FileTrashListResult, FileTrashParams, FileTrashPurgeParams, FileTrashRestoreParams,
-    FileWriteAbortParams, FileWriteChunkParams, FileWriteCloseParams, FileWriteOpenParams,
-    OperationKind, Request, RpcRequest, RpcResult, TicketToken, TicketUse, decode_file_chunk,
+    FileMkdirParams, FileOperationResult, FilePurgeBatchItem, FilePurgeBatchParams,
+    FilePurgeParams, FileReadChunkParams, FileReadCloseParams, FileReadOpenParams,
+    FileTrashEmptyParams, FileTrashListParams, FileTrashListResult, FileTrashParams,
+    FileTrashPurgeParams, FileTrashRestoreParams, FileWriteAbortParams, FileWriteChunkParams,
+    FileWriteCloseParams, FileWriteOpenParams, OperationKind, Request, RpcRequest, RpcResult,
+    TicketToken, TicketUse, decode_file_chunk, file_purge_batch_digest, file_purge_batch_target,
     file_purge_digest, file_purge_target, file_trash_empty_digest, file_trash_empty_target,
     file_trash_purge_digest, file_trash_purge_target,
 };
@@ -370,6 +371,98 @@ pub async fn purge_file(
     match result? {
         FileOperationResult::Purged => Ok(StatusCode::NO_CONTENT),
         _ => Err(ApiError::internal("Helper 返回了错误的永久删除结果类型")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PurgeBatchItemRequest {
+    pub pool_id: String,
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PurgeBatchRequest {
+    pub items: Vec<PurgeBatchItemRequest>,
+}
+
+/// `POST /storage/files/purge`：
+/// 批量永久删除多个文件/目录，可跨存储池；一张 `file.purge` 票据绑定全部目标。
+pub async fn purge_files_batch(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    headers: HeaderMap,
+    Json(request): Json<PurgeBatchRequest>,
+) -> Result<StatusCode, ApiError> {
+    auth.require(Permission::FileWrite)?;
+    if request.items.is_empty() {
+        return Err(ApiError::validation("批量永久删除列表不能为空", "items"));
+    }
+    if request.items.len() > 1000 {
+        return Err(ApiError::validation("一次最多永久删除 1000 项", "items"));
+    }
+    let identity = load_identity(&state, &auth).await?;
+    let mut mount_paths = std::collections::HashMap::<String, String>::new();
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(request.items.len());
+    for item in request.items {
+        let path = normalize_path(&item.path)?;
+        if path.is_empty() {
+            return Err(ApiError::validation("永久删除需要文件路径", "path"));
+        }
+        let pool = load_pool(&state, &item.pool_id).await?;
+        let pool_id = pool.id.to_string();
+        mount_paths.insert(pool_id.clone(), pool.mount_path);
+        pairs.push((pool_id, path));
+    }
+    pairs.sort();
+    pairs.dedup();
+    let token = ticket_header(&headers)?;
+    let target = file_purge_batch_target();
+    let digest = file_purge_batch_digest(&pairs);
+    let ticket = TicketUse {
+        token: TicketToken::new(token),
+        op: OperationKind::FilePurge,
+        target: target.clone(),
+        operation_digest: digest,
+    };
+    let items = pairs
+        .iter()
+        .map(|(pool_id, path)| FilePurgeBatchItem {
+            pool_id: pool_id.clone(),
+            mount_path: mount_paths.get(pool_id).cloned().unwrap_or_default(),
+            path: path.clone(),
+        })
+        .collect();
+    let result = call_file(
+        &state,
+        RpcRequest::FilePurgeBatch(FilePurgeBatchParams {
+            ticket,
+            items,
+            identity,
+        }),
+    )
+    .await;
+    let outcome = if result.is_ok() {
+        AuditOutcome::Success
+    } else {
+        AuditOutcome::Failure
+    };
+    state
+        .audit
+        .record_lossy(
+            &AuditEvent::new(AuditSource::Core, auth.actor(), "file.purge.batch")
+                .with_target(target)
+                .with_outcome(outcome)
+                .with_detail(serde_json::json!({
+                    "count": pairs.len(),
+                    "items": pairs,
+                })),
+        )
+        .await;
+    match result? {
+        FileOperationResult::Purged => Ok(StatusCode::NO_CONTENT),
+        _ => Err(ApiError::internal(
+            "Helper 返回了错误的批量永久删除结果类型",
+        )),
     }
 }
 
@@ -805,6 +898,9 @@ pub struct FileTaskRequest {
     pub source: String,
     #[serde(default)]
     pub destination: Option<String>,
+    /// 目标存储池；缺省与源存储池相同。跨池复制/剪切时填写。
+    #[serde(default, alias = "dest_pool_id")]
+    pub destination_pool_id: Option<String>,
     #[serde(default)]
     pub overwrite: bool,
 }
@@ -842,8 +938,19 @@ pub async fn create_file_task(
     if destination.is_empty() {
         return Err(ApiError::validation("destination 不能为空", "destination"));
     }
+    let source_pool_id = pool.id.to_string();
+    let destination_pool_id = match request
+        .destination_pool_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) if raw != source_pool_id => load_pool(&state, raw).await?.id.to_string(),
+        _ => source_pool_id.clone(),
+    };
     let payload = FileTaskPayload {
-        pool_id: pool.id.to_string(),
+        pool_id: source_pool_id.clone(),
+        destination_pool_id: Some(destination_pool_id.clone()),
         source: source.clone(),
         destination: destination.clone(),
         overwrite: request.overwrite,
@@ -856,21 +963,22 @@ pub async fn create_file_task(
         file_kind::COPY
     };
     let task = Task::new(task_kind, json!(payload))
-        .with_target(format!("file:{}:{destination}", pool.id))
+        .with_target(format!("file:{destination_pool_id}:{destination}"))
         .with_owner(UserId::new(auth.session.user.id));
     let created = state.tasks.enqueue(&task, None).await?;
     state
         .audit
         .record_lossy(
             &AuditEvent::new(AuditSource::Core, auth.actor(), "file.task.create")
-                .with_target(format!("{}:{destination}", pool.id))
+                .with_target(format!("{destination_pool_id}:{destination}"))
                 .with_outcome(AuditOutcome::Success)
                 .with_detail(json!({
                     "task_id": created.id.to_string(),
                     "operation": operation,
                     "source": source,
+                    "source_pool": source_pool_id,
                     "destination": destination,
-                    "pool": pool.id.to_string(),
+                    "destination_pool": destination_pool_id,
                 })),
         )
         .await;

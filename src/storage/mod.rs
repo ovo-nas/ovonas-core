@@ -966,7 +966,11 @@ pub struct PartitionTaskPayload {
 /// 后台文件复制/移动任务载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileTaskPayload {
+    /// 源存储池 ID。
     pub pool_id: String,
+    /// 目标存储池 ID；缺省表示与源存储池相同（兼容旧任务数据）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_pool_id: Option<String>,
     pub source: String,
     pub destination: String,
     #[serde(default)]

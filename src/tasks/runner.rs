@@ -323,14 +323,19 @@ impl StorageTaskRunner {
         let payload: FileTaskPayload = decode(task)?;
         let source = normalize_file_path(&payload.source)?;
         let destination = normalize_file_path(&payload.destination)?;
-        if source == destination || destination.starts_with(&format!("{source}/")) {
+        let destination_pool_id = payload
+            .destination_pool_id
+            .clone()
+            .unwrap_or_else(|| payload.pool_id.clone());
+        let same_pool = destination_pool_id == payload.pool_id;
+        if same_pool && (source == destination || destination.starts_with(&format!("{source}/"))) {
             return Err(Problem::new(
                 codes::VALIDATION,
                 "目标路径不能是源路径本身或位于源目录内部",
             ));
         }
         let is_move = task.kind == file_kind::MOVE;
-        let access = FileAccess::for_user_parts(
+        let source_access = FileAccess::for_user_parts(
             self.helper.clone(),
             self.storage.clone(),
             self.db.clone(),
@@ -339,6 +344,19 @@ impl StorageTaskRunner {
         )
         .await
         .map_err(|error| error.into_problem())?;
+        let destination_access = if same_pool {
+            source_access.clone()
+        } else {
+            FileAccess::for_user_parts(
+                self.helper.clone(),
+                self.storage.clone(),
+                self.db.clone(),
+                payload.user_id,
+                &destination_pool_id,
+            )
+            .await
+            .map_err(|error| error.into_problem())?
+        };
 
         let mut stack = vec![(source.clone(), destination.clone())];
         let mut files = 0u64;
@@ -346,13 +364,13 @@ impl StorageTaskRunner {
         let mut processed = 0u64;
 
         while let Some((src, dst)) = stack.pop() {
-            let entry = access
+            let entry = source_access
                 .stat(&src)
                 .await
                 .map_err(|error| error.into_problem())?;
             match entry.kind.as_str() {
                 "directory" => {
-                    if file_exists(&access, &dst)
+                    if file_exists(&destination_access, &dst)
                         .await
                         .map_err(|e| e.into_problem())?
                     {
@@ -362,19 +380,22 @@ impl StorageTaskRunner {
                                 "目标目录已存在；如需合并请显式允许覆盖",
                             ));
                         }
-                        let existing = access.stat(&dst).await.map_err(|e| e.into_problem())?;
+                        let existing = destination_access
+                            .stat(&dst)
+                            .await
+                            .map_err(|e| e.into_problem())?;
                         if existing.kind != "directory" {
                             return Err(Problem::new(codes::FILE_CONFLICT, "目标已存在且不是目录"));
                         }
                     } else {
                         let (parent, name) = split_relative(&dst)?;
-                        access
+                        destination_access
                             .mkdir(&parent, &name)
                             .await
                             .map_err(|error| error.into_problem())?;
                         files += 1;
                     }
-                    let mut children = access
+                    let mut children = source_access
                         .list_all(&src)
                         .await
                         .map_err(|error| error.into_problem())?;
@@ -394,7 +415,7 @@ impl StorageTaskRunner {
                     }
                 }
                 "file" => {
-                    let dst_exists = file_exists(&access, &dst)
+                    let dst_exists = file_exists(&destination_access, &dst)
                         .await
                         .map_err(|e| e.into_problem())?;
                     if dst_exists && !payload.overwrite {
@@ -406,7 +427,7 @@ impl StorageTaskRunner {
                     }
                     let (parent, name) = split_relative(&dst)?;
                     if !parent.is_empty()
-                        && !file_exists(&access, &parent)
+                        && !file_exists(&destination_access, &parent)
                             .await
                             .map_err(|e| e.into_problem())?
                     {
@@ -414,34 +435,39 @@ impl StorageTaskRunner {
                             .with_detail(parent));
                     }
                     let _ = name;
-                    let read = access
+                    let read = source_access
                         .open_read(&src)
                         .await
                         .map_err(|error| error.into_problem())?;
-                    let session = match access.open_write(&dst, payload.overwrite).await {
+                    let session = match destination_access.open_write(&dst, payload.overwrite).await
+                    {
                         Ok(session) => session,
                         Err(error) => {
-                            let _ = access.close_read(&read).await;
+                            let _ = source_access.close_read(&read).await;
                             return Err(error.into_problem());
                         }
                     };
                     let mut offset = 0u64;
                     while offset < read.size {
                         let len = (read.size - offset).min(u64::from(FILE_CHUNK_MAX)) as u32;
-                        let (chunk, eof) = match access.read_chunk(&read, offset, len).await {
+                        let (chunk, eof) = match source_access.read_chunk(&read, offset, len).await
+                        {
                             Ok(value) => value,
                             Err(error) => {
-                                access.abort_write(&session).await;
-                                let _ = access.close_read(&read).await;
+                                destination_access.abort_write(&session).await;
+                                let _ = source_access.close_read(&read).await;
                                 return Err(error.into_problem());
                             }
                         };
                         if chunk.is_empty() {
                             break;
                         }
-                        if let Err(error) = access.write_chunk(&session, offset, &chunk).await {
-                            access.abort_write(&session).await;
-                            let _ = access.close_read(&read).await;
+                        if let Err(error) = destination_access
+                            .write_chunk(&session, offset, &chunk)
+                            .await
+                        {
+                            destination_access.abort_write(&session).await;
+                            let _ = source_access.close_read(&read).await;
                             return Err(error.into_problem());
                         }
                         offset += chunk.len() as u64;
@@ -449,12 +475,12 @@ impl StorageTaskRunner {
                             break;
                         }
                     }
-                    if let Err(error) = access.close_write(&session).await {
-                        access.abort_write(&session).await;
-                        let _ = access.close_read(&read).await;
+                    if let Err(error) = destination_access.close_write(&session).await {
+                        destination_access.abort_write(&session).await;
+                        let _ = source_access.close_read(&read).await;
                         return Err(error.into_problem());
                     }
-                    let _ = access.close_read(&read).await;
+                    let _ = source_access.close_read(&read).await;
                     files += 1;
                     bytes += offset;
                 }
@@ -479,7 +505,7 @@ impl StorageTaskRunner {
         }
 
         if is_move {
-            access
+            source_access
                 .trash(&source)
                 .await
                 .map_err(|error| error.into_problem())?;
@@ -488,7 +514,9 @@ impl StorageTaskRunner {
         Ok(Some(json!({
             "operation": task.kind,
             "source": source,
+            "source_pool": payload.pool_id,
             "destination": destination,
+            "destination_pool": destination_pool_id,
             "entries": files,
             "bytes": bytes,
             "moved": is_move,

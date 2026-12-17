@@ -109,6 +109,7 @@ pub fn router() -> Router<AppState> {
             post(files::create_file_task),
         )
         .route("/storage/pools/{id}/dirs", post(files::create_directory))
+        .route("/storage/files/purge", post(files::purge_files_batch))
         .route("/storage/devices", get(storage::list_devices))
         .route(
             "/storage/devices/{stable_id}/wipe",
