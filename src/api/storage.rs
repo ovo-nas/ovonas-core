@@ -236,7 +236,23 @@ pub async fn list_devices(
     Query(query): Query<DeviceQuery>,
 ) -> Result<Json<StorageDeviceList>, ApiError> {
     auth.require(Permission::StorageView)?;
-    let devices = helper_devices(&state, query.smart.unwrap_or(true)).await?;
+    let mut devices = helper_devices(&state, query.smart.unwrap_or(true)).await?;
+    // Helper 只看宿主机挂载/内核视图；Btrfs 多设备池只有主设备出现在挂载表里，
+    // 其余成员盘可能看起来“未挂载”。在 Core 层用池成员记录补齐占用关系，
+    // 避免把已属于存储池的磁盘错误显示为可用磁盘。
+    let pools = state.storage.list().await?;
+    for device in &mut devices {
+        let Some(stable_id) = device.stable_id.as_deref() else {
+            continue;
+        };
+        if let Some(pool) = pools.iter().find(|pool| {
+            pool.members
+                .iter()
+                .any(|member| member.stable_id == stable_id)
+        }) {
+            device.in_use_by = Some(pool.name.clone());
+        }
+    }
     Ok(Json(StorageDeviceList {
         items: devices.into_iter().map(StorageDeviceView::from).collect(),
     }))
@@ -414,6 +430,23 @@ async fn ensure_name_and_mount_free(
     Ok(())
 }
 
+async fn ensure_devices_not_in_pools(state: &AppState, spec: &ParsedSpec) -> Result<(), ApiError> {
+    let pools = state.storage.list().await?;
+    for device in &spec.devices {
+        let path = device.as_path();
+        if let Some(pool) = pools
+            .iter()
+            .find(|pool| pool.members.iter().any(|member| member.stable_id == path))
+        {
+            return Err(ApiError::conflict(
+                "设备已被现有存储池占用",
+                format!("{path} 是存储池 {}（{}）的成员", pool.name, pool.id),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `POST /api/v1/storage/pools`
 #[utoipa::path(
     post,
@@ -460,6 +493,7 @@ pub async fn create_pool(
         &plan.target,
     )?;
     ensure_name_and_mount_free(&state, &spec, None).await?;
+    ensure_devices_not_in_pools(&state, &spec).await?;
 
     let pool_id = PoolId::new();
     let task_payload = CreateTaskPayload {
@@ -575,6 +609,7 @@ pub async fn import_pool(
 
     let ticket = require_ticket(payload.ticket.as_ref(), &headers, op)?;
     ensure_name_and_mount_free(&state, &spec, None).await?;
+    ensure_devices_not_in_pools(&state, &spec).await?;
 
     let pool_id = PoolId::new();
     let task_payload = CreateTaskPayload {

@@ -656,6 +656,13 @@ pub fn build_plan(
                 info.lock_reason.as_deref().unwrap_or("原因未知")
             ));
         }
+        if let Some(pool) = existing_pools
+            .iter()
+            .find(|pool| pool.members.iter().any(|member| member.stable_id == path))
+        {
+            plan.blockers
+                .push(format!("设备 {path} 已被存储池 {} 使用", pool.name));
+        }
         if info.kind != "disk" && info.kind != "partition" {
             plan.blockers
                 .push(format!("设备 {path} 不是物理整盘（kind={}）", info.kind));
@@ -1211,6 +1218,13 @@ mod tests {
         .expect("plan");
         assert!(plan.blockers.iter().any(|b| b.contains("名称")));
         assert!(plan.blockers.iter().any(|b| b.contains("挂载点")));
+        assert!(
+            plan.blockers
+                .iter()
+                .any(|b| b.contains("已被存储池 tank 使用")),
+            "{:?}",
+            plan.blockers
+        );
         assert!(
             plan.warnings.iter().any(|w| w.contains("已有文件系统")),
             "{:?}",
