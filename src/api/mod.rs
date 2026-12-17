@@ -5,6 +5,7 @@
 //! * 只有 `/health` 与 `/openapi.json` 允许匿名访问；
 //! * 未知路径返回 problem+json 而不是 axum 默认的空 404。
 
+pub mod alerts;
 pub mod apps;
 pub mod audit;
 pub mod auth;
@@ -111,6 +112,11 @@ pub fn router() -> Router<AppState> {
         )
         .route("/storage/pools/{id}/dirs", post(files::create_directory))
         .route("/storage/files/purge", post(files::purge_files_batch))
+        .route("/storage/alerts", get(alerts::list_storage_alerts))
+        .route(
+            "/storage/alerts/{id}/dismiss",
+            post(alerts::dismiss_storage_alert),
+        )
         .route("/storage/devices", get(storage::list_devices))
         .route(
             "/storage/devices/{stable_id}/wipe",

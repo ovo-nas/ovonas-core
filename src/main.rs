@@ -121,6 +121,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 任务 worker：把 queued 任务交给执行器（Helper），结果写回任务表。
     state.start_workers();
+    // 存储池成员盘离线监控：自动卸载失联的池并在主页产生告警。
+    ovonas_core::storage_monitor::spawn(state.clone());
 
     ovonas_core::app::warn_if_missing_dist(&config.web.dist_dir);
 

@@ -243,18 +243,29 @@ impl StorageTaskRunner {
         };
 
         let outcome = self.call(request).await?;
-        let status = match action {
-            PoolAction::Mount => Some(PoolStatus::Online),
-            PoolAction::Unmount | PoolAction::Destroy => Some(PoolStatus::Unmounted),
-            PoolAction::Scrub => None,
-        };
-        if let Some(status) = status {
-            if let Err(error) = self.storage.update_status(payload.pool_id, status).await {
-                tracing::warn!(
-                    pool = %payload.pool_id,
-                    error = %error,
-                    "池状态写回失败（不影响已执行的磁盘操作）"
-                );
+        if matches!(action, PoolAction::Destroy) {
+            self.storage
+                .delete(payload.pool_id)
+                .await
+                .map_err(|error| {
+                    Problem::new(codes::INTERNAL, "销毁完成但删除存储池记录失败")
+                        .with_detail(error.to_string())
+                })?;
+        } else {
+            let status = match action {
+                PoolAction::Mount => Some(PoolStatus::Online),
+                PoolAction::Unmount => Some(PoolStatus::Unmounted),
+                PoolAction::Scrub => None,
+                PoolAction::Destroy => None,
+            };
+            if let Some(status) = status {
+                if let Err(error) = self.storage.update_status(payload.pool_id, status).await {
+                    tracing::warn!(
+                        pool = %payload.pool_id,
+                        error = %error,
+                        "池状态写回失败（不影响已执行的磁盘操作）"
+                    );
+                }
             }
         }
 
