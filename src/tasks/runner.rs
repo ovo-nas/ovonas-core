@@ -52,6 +52,22 @@ impl StorageTaskRunner {
         }
     }
 
+    async fn owner_host_id(&self, task: &Task) -> Option<(u32, u32)> {
+        let user_id = task.owner?.get();
+        use sqlx::Row as _;
+        let row =
+            sqlx::query("SELECT host_uid, host_gid FROM users WHERE id = ?1 AND disabled = 0")
+                .bind(user_id)
+                .fetch_optional(&self.db)
+                .await
+                .ok()??;
+        let uid: Option<i64> = row.try_get("host_uid").ok()?;
+        let gid: Option<i64> = row.try_get("host_gid").ok()?;
+        let uid = u32::try_from(uid?).ok()?;
+        let gid = u32::try_from(gid?).ok()?;
+        Some((uid, gid))
+    }
+
     async fn execute(
         &self,
         task: &Task,
@@ -94,6 +110,7 @@ impl StorageTaskRunner {
         let spec = parse_spec(&payload.spec.plan_spec()).map_err(|error| error.into_problem())?;
         let devices = spec.devices.clone();
         let ticket = payload.authorization.ticket_use(token.clone());
+        let owner = self.owner_host_id(task).await;
         let filesystem = filesystem_arg(spec.filesystem);
         let profiles = spec.profiles.clone();
 
@@ -111,6 +128,8 @@ impl StorageTaskRunner {
                 mount_path: spec.mount_path.clone(),
                 data_profile: profiles.as_ref().map(|(data, _)| data.clone()),
                 metadata_profile: profiles.as_ref().map(|(_, metadata)| metadata.clone()),
+                root_uid: owner.map(|(uid, _)| uid),
+                root_gid: owner.map(|(_, gid)| gid),
             })
         } else {
             RpcRequest::StorageCreatePool(StorageCreatePoolParams {
@@ -121,6 +140,8 @@ impl StorageTaskRunner {
                 mount_path: spec.mount_path.clone(),
                 data_profile: profiles.as_ref().map(|(data, _)| data.clone()),
                 metadata_profile: profiles.as_ref().map(|(_, metadata)| metadata.clone()),
+                root_uid: owner.map(|(uid, _)| uid),
+                root_gid: owner.map(|(_, gid)| gid),
             })
         };
         let outcome = self.call(request).await?;
