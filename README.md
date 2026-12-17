@@ -1,19 +1,30 @@
 # ovonas-core
 
-ovoNAS Core：非特权 API 服务、会话与 RBAC、Task Manager、Web UI 静态托管。
+ovoNAS Core：非特权 API 服务、会话与 RBAC、任务调度、文件与共享编排、审计与 Web UI 静态托管。以 `nas` 用户运行，不执行任何特权命令。
 
-本仓库是 [ovoNAS](https://github.com/ovo-nas/ovonas) 多仓库布局中的一个部件，可独立构建、测试与发版。
+## 主要模块
 
-## 构建
+- `api/`：`/api/v1` handlers、DTO、OpenAPI；覆盖认证、设置引导、系统信息/指标/依赖、用户/组、存储池/设备/告警、文件/回收站、共享、任务、审计、应用/运行时。
+- `session/`：Argon2id 登录、限流、会话 Cookie/CSRF、首次管理员引导。
+- `tasks/`：SQLite 持久化任务队列（并发 worker、目标互斥）；`StorageTaskRunner` 执行存储计划与后台文件复制/移动（跨池）；重启恢复 interrupted。
+- `storage/`：池记录仓储、计划编排、创建/导入/挂载/卸载/Scrub/销毁/擦除任务。
+- `storage_monitor/`：每 5 秒探测设备，成员盘丢失自动卸载并写主页告警；盘恢复后解除告警/状态。
+- `file_access.rs`：经 Helper 的分块文件读写/回收站/重命名/清理封装；Core 不直接碰用户数据。
+- `shares.rs`、`smb.rs`、`nfs.rs`、`webdav.rs`、`ftp.rs`：共享配置、内置 WebDAV/FTP(S) 服务与协议 ACL。
+- `audit.rs`：SQLite + JSONL 双写、过滤/分页/计数/清空。
+- `settings.rs`：白名单设置校验与 Helper 落盘。
+- `identity_sync.rs`：启动时用户映射对账。
+- `catalog.rs`：本地 Compose Catalog 与结构化 YAML 风险扫描；部署接口当前未启用。
+- `db.rs`：SQLite 迁移与升级前 `VACUUM INTO` 备份。
 
-内部依赖以并列目录的 `path` 形式声明，因此本地需要把依赖仓库检出到同级目录：
+## 认证与授权
 
-```text
-work/
-├── ovonas-core/
-- `../ovonas-common/`
-- `../ovonas-rpc/`
-```
+- Web 登录：`admin_users` + Argon2id；会话默认 8h 绝对/30min 空闲；CSRF 校验所有非 GET 请求。
+- 二次认证：密码只经 `VerifyPassword` 转发给 Helper，Core 不保存、不写日志。
+- 票据：计划摘要由 Core、Helper、Web 使用同一 `operation_digest`；Core 只能请 Helper 校验/消费。
+- 权限矩阵：`ovonas_common::auth::allows`；存储破坏操作仅 Administrator。
+
+## 构建与测试
 
 ```bash
 cargo fmt --all -- --check
@@ -21,11 +32,12 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
-## 版本
+## 当前边界
 
-当前 `0.1.0`，对应 ovoNAS P0 骨架。内部依赖按 Git tag `v0.1.0` 对齐；
-跨仓库改动请先发依赖仓库的新 tag，再更新本仓库的 `path`/`tag`。
+- 应用安装/更新/卸载与运行时自动安装接口返回明确错误（未启用）；只支持 Catalog 浏览、风险预审、Docker 只读状态/容器列表。
+- 日志归档设置目前为前端本地设置，无后台归档任务。
+- WebDAV LOCK 为进程内锁；PROPPATCH 死属性已持久化。
 
-## 许可
+## 版本与许可
 
-AGPL-3.0-or-later，见 [LICENSE](LICENSE)。
+当前 `0.1.0`（Demo 基线）。AGPL-3.0-or-later，见 [LICENSE](LICENSE)。
