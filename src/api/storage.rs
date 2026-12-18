@@ -1002,8 +1002,25 @@ pub async fn expand_pool(
         }
     }
 
-    // Core 预检空盘状态；Helper 执行前还会独立重扫复检。
+    // Core 预检当前挂载状态与空盘状态；Helper 执行前还会独立重扫复检。
     let devices = helper_devices(&state, false).await?;
+    let mounted = record.members.iter().any(|member| {
+        devices.iter().any(|item| {
+            item.mounted
+                && (item.id == member.stable_id
+                    || item.stable_id.as_deref() == Some(member.stable_id.as_str()))
+        })
+    });
+    if !mounted {
+        let _ = state
+            .storage
+            .update_status(record.id, PoolStatus::Unmounted)
+            .await;
+        return Err(ApiError::conflict(
+            "存储池当前未挂载",
+            "在线扩容需要先挂载 Btrfs 存储池",
+        ));
+    }
     let info = devices
         .iter()
         .find(|item| {

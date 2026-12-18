@@ -61,10 +61,18 @@ pub async fn check_once(state: &AppState) -> Result<(), String> {
         other => return Err(format!("Helper 返回了意外的设备列表结果：{other:?}")),
     };
     let mut present = HashSet::new();
+    let mut mounted_devices = HashSet::new();
     for device in devices {
-        present.insert(device.id);
-        if let Some(stable_id) = device.stable_id {
-            present.insert(stable_id);
+        let is_mounted = device.mounted;
+        present.insert(device.id.clone());
+        if let Some(stable_id) = &device.stable_id {
+            present.insert(stable_id.clone());
+        }
+        if is_mounted {
+            mounted_devices.insert(device.id);
+            if let Some(stable_id) = device.stable_id {
+                mounted_devices.insert(stable_id);
+            }
         }
     }
 
@@ -131,6 +139,40 @@ pub async fn check_once(state: &AppState) -> Result<(), String> {
                     tracing::warn!(pool = %pool.name, %error, "恢复存储池状态失败");
                 } else {
                     tracing::info!(pool = %pool.name, "存储池成员已恢复在线，状态改为未挂载");
+                }
+            } else if matches!(pool.status, PoolStatus::Online | PoolStatus::Degraded) {
+                // 成员都存在但没有任何成员处于挂载状态：可能是重启后未自动挂载，
+                // 或外部执行了卸载。纠正陈旧状态，避免后续在线操作在 Helper 处才失败。
+                let mounted = pool
+                    .members
+                    .iter()
+                    .any(|member| mounted_devices.contains(&member.stable_id));
+                if !mounted {
+                    if let Err(error) = state
+                        .storage
+                        .update_status(pool.id, PoolStatus::Unmounted)
+                        .await
+                    {
+                        tracing::warn!(pool = %pool.name, %error, "更新存储池未挂载状态失败");
+                    } else {
+                        state
+                            .audit
+                            .record_lossy(
+                                &AuditEvent::new(
+                                    AuditSource::Core,
+                                    Actor::system(),
+                                    "storage.pool.reconcile_unmounted",
+                                )
+                                .with_target(pool_id.clone())
+                                .with_outcome(AuditOutcome::Success)
+                                .with_detail(json!({
+                                    "pool": pool.name,
+                                    "reason": "mount_missing",
+                                })),
+                            )
+                            .await;
+                        tracing::info!(pool = %pool.name, "存储池当前未挂载，状态已校正为 unmounted");
+                    }
                 }
             }
             continue;
