@@ -19,8 +19,8 @@ use ovonas_common::auth::Role;
 use ovonas_common::config::Config;
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{
-    IdentityOperationResult, Request as RpcRequestEnvelope, RpcRequest, RpcResult, UserAuthResult,
-    UserPasswordResult,
+    IdentityOperationResult, LinuxUserResult, Request as RpcRequestEnvelope, RpcRequest, RpcResult,
+    UserAuthResult, UserPasswordResult,
 };
 use ovonas_core::clock::ManualClock;
 use ovonas_core::{AppState, db, router, session};
@@ -164,6 +164,33 @@ impl MockHelper {
                                 RpcResult::Identity(IdentityOperationResult::Removed),
                             )
                         }
+                        RpcRequest::LinuxUserEnsure(params) => ovonas_common::rpc::Response::ok(
+                            id,
+                            RpcResult::LinuxUser(LinuxUserResult {
+                                username: params.username,
+                                uid: params.uid,
+                                gid: params.gid,
+                                changed: true,
+                            }),
+                        ),
+                        RpcRequest::LinuxUserSync(params) => ovonas_common::rpc::Response::ok(
+                            id,
+                            RpcResult::LinuxUser(LinuxUserResult {
+                                username: params.new_username,
+                                uid: params.new_uid,
+                                gid: params.new_gid,
+                                changed: true,
+                            }),
+                        ),
+                        RpcRequest::LinuxUserDelete(params) => ovonas_common::rpc::Response::ok(
+                            id,
+                            RpcResult::LinuxUser(LinuxUserResult {
+                                username: params.username,
+                                uid: params.uid,
+                                gid: params.gid,
+                                changed: true,
+                            }),
+                        ),
                         RpcRequest::IdentityList(_) => ovonas_common::rpc::Response::ok(
                             id,
                             RpcResult::Identity(IdentityOperationResult::Listing(Vec::new())),

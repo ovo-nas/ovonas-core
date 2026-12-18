@@ -12,7 +12,8 @@
 
 use ovonas_common::error::Problem;
 use ovonas_common::rpc::{
-    IdentityEntry, IdentityOperationResult, IdentityPutParams, IdentityRemoveParams, Request,
+    IdentityEntry, IdentityOperationResult, IdentityPutParams, IdentityRemoveParams,
+    LinuxUserDeleteParams, LinuxUserEnsureParams, LinuxUserResult, LinuxUserSyncParams, Request,
     RpcRequest, RpcResult, TicketUse, UserPasswordResult, UserSetPasswordParams,
 };
 use ovonas_common::secret::SecretString;
@@ -90,6 +91,88 @@ pub async fn set_linux_password(
     )
     .await?;
     Ok(())
+}
+
+async fn call_linux_user(
+    state: &AppState,
+    request: RpcRequest,
+) -> Result<LinuxUserResult, ApiError> {
+    match state.helper.call(&Request::new(request)).await {
+        Ok(RpcResult::LinuxUser(result)) => Ok(result),
+        Ok(other) => Err(ApiError::internal(format!(
+            "Helper 返回了非 Linux 用户同步结果：{other:?}"
+        ))),
+        Err(ovonas_rpc::ClientError::Denied(problem)) => Err(ApiError::from_problem(problem)),
+        Err(error) => Err(ApiError::unavailable(error.to_string())),
+    }
+}
+
+/// 确保 ovoNAS 用户对应的 Linux 系统账号与 UID/GID 存在；返回是否新建了 Linux 账号。
+pub async fn ensure_linux_user(state: &AppState, user: &UserRecord) -> Result<bool, ApiError> {
+    let (Some(uid), Some(gid)) = (user.host_uid, user.host_gid) else {
+        return Err(ApiError::validation(
+            "用户缺少宿主机 UID/GID，无法同步 Linux 账号",
+            "host_uid/host_gid",
+        ));
+    };
+    let result = call_linux_user(
+        state,
+        RpcRequest::LinuxUserEnsure(LinuxUserEnsureParams {
+            username: user.username.clone(),
+            uid,
+            gid,
+        }),
+    )
+    .await?;
+    Ok(result.changed)
+}
+
+/// 同步用户名 / UID/GID 变更到 Linux 系统账号；返回是否实际修改了宿主机账号。
+pub async fn sync_linux_user(
+    state: &AppState,
+    old: &UserRecord,
+    new: &UserRecord,
+) -> Result<bool, ApiError> {
+    let (Some(old_uid), Some(old_gid), Some(new_uid), Some(new_gid)) =
+        (old.host_uid, old.host_gid, new.host_uid, new.host_gid)
+    else {
+        return Err(ApiError::validation(
+            "用户缺少宿主机 UID/GID，无法同步 Linux 账号",
+            "host_uid/host_gid",
+        ));
+    };
+    let result = call_linux_user(
+        state,
+        RpcRequest::LinuxUserSync(LinuxUserSyncParams {
+            user_id: old.id,
+            old_username: old.username.clone(),
+            new_username: new.username.clone(),
+            old_uid,
+            old_gid,
+            new_uid,
+            new_gid,
+        }),
+    )
+    .await?;
+    Ok(result.changed)
+}
+
+/// 删除 ovoNAS 用户对应的 Linux 系统账号（不删除用户文件）；返回是否实际删除了账号。
+pub async fn delete_linux_user(state: &AppState, user: &UserRecord) -> Result<bool, ApiError> {
+    let (Some(uid), Some(gid)) = (user.host_uid, user.host_gid) else {
+        return Ok(false);
+    };
+    let result = call_linux_user(
+        state,
+        RpcRequest::LinuxUserDelete(LinuxUserDeleteParams {
+            user_id: user.id,
+            username: user.username.clone(),
+            uid,
+            gid,
+        }),
+    )
+    .await?;
+    Ok(result.changed)
 }
 
 /// 同步一个用户的映射（对账/首次引导，不带票据；Helper 会要求幂等或引导例外）。

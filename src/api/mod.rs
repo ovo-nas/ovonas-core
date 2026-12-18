@@ -168,6 +168,7 @@ pub(crate) fn rpc_result_kind(result: &ovonas_common::rpc::RpcResult) -> &'stati
         RpcResult::Identity(_) => "identity",
         RpcResult::UserAuthenticated(_) => "user_authenticated",
         RpcResult::UserPasswordChanged(_) => "user_password_changed",
+        RpcResult::LinuxUser(_) => "linux_user",
         RpcResult::Smb(_) => "smb",
         RpcResult::SmbPassword(_) => "smb_password",
         RpcResult::Config(_) => "config",

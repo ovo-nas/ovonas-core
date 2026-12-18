@@ -76,15 +76,26 @@ pub async fn create_admin(
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty()),
         role: Role::Administrator,
-        // 首次引导默认映射到常见宿主机管理员 UID/GID；可在用户页修改。
-        host_uid: Some(payload.host_uid.unwrap_or(1000)),
-        host_gid: Some(payload.host_gid.unwrap_or(1000)),
+        // 未指定时由用户仓储自动分配新的宿主机 UID/GID，并同步创建 Linux 账号。
+        host_uid: payload.host_uid,
+        host_gid: payload.host_gid,
         disabled: false,
         is_super_admin: true,
     };
     let created = users::create(&state.db, new_user).await?;
+    let linux_created = match crate::identity_sync::ensure_linux_user(&state, &created).await {
+        Ok(changed) => changed,
+        Err(error) => {
+            tracing::warn!(user_id = created.id, %error, "初始化创建 Linux 账号失败，回滚");
+            let _ = users::delete_record(&state.db, created.id).await;
+            return Err(error);
+        }
+    };
     if let Err(error) = crate::identity_sync::sync_user(&state, &created).await {
         crate::identity_sync::warn_sync(&created, &error);
+        if linux_created {
+            let _ = crate::identity_sync::delete_linux_user(&state, &created).await;
+        }
         let _ = users::delete_record(&state.db, created.id).await;
         return Err(error);
     }
@@ -93,6 +104,9 @@ pub async fn create_admin(
     {
         tracing::warn!(user_id = created.id, %error, "初始化设置 Linux 账号密码失败，回滚");
         let _ = crate::identity_sync::remove_user(&state, created.id).await;
+        if linux_created {
+            let _ = crate::identity_sync::delete_linux_user(&state, &created).await;
+        }
         let _ = users::delete_record(&state.db, created.id).await;
         return Err(error);
     }

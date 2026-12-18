@@ -448,8 +448,8 @@ pub async fn delete_record(pool: &SqlitePool, id: i64) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// 删除用户；最后一个启用的管理员不可删除。
-pub async fn delete(pool: &SqlitePool, id: i64) -> Result<UserRecord, ApiError> {
+/// 校验用户是否允许删除（不改数据库）；供 Core 在同步删除 Linux 用户前预检。
+pub async fn validate_delete(pool: &SqlitePool, id: i64) -> Result<UserRecord, ApiError> {
     let user = get(pool, id).await?;
     if user.is_super_admin {
         return Err(super_admin_protected("删除"));
@@ -457,6 +457,12 @@ pub async fn delete(pool: &SqlitePool, id: i64) -> Result<UserRecord, ApiError> 
     if user.role == Role::Administrator && !user.disabled {
         ensure_another_admin(pool, id).await?;
     }
+    Ok(user)
+}
+
+/// 删除用户；最后一个启用的管理员不可删除。
+pub async fn delete(pool: &SqlitePool, id: i64) -> Result<UserRecord, ApiError> {
+    let user = validate_delete(pool, id).await?;
     sqlx::query("DELETE FROM users WHERE id = ?1")
         .bind(id)
         .execute(pool)

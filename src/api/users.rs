@@ -163,6 +163,14 @@ pub async fn create_user(
     };
 
     let created = users::create(&state.db, new).await?;
+    let linux_created = match identity_sync::ensure_linux_user(&state, &created).await {
+        Ok(changed) => changed,
+        Err(error) => {
+            tracing::warn!(user_id = created.id, %error, "创建 Linux 账号失败，回滚用户创建");
+            let _ = users::delete_record(&state.db, created.id).await;
+            return Err(error);
+        }
+    };
     let ticket = created
         .host_uid
         .zip(created.host_gid)
@@ -177,12 +185,18 @@ pub async fn create_user(
         });
     if let Err(error) = identity_sync::sync_user_with_ticket(&state, &created, ticket).await {
         identity_sync::warn_sync(&created, &error);
+        if linux_created {
+            let _ = identity_sync::delete_linux_user(&state, &created).await;
+        }
         let _ = users::delete_record(&state.db, created.id).await;
         return Err(error);
     }
     if let Err(error) = identity_sync::set_linux_password(&state, &created, &linux_password).await {
         tracing::warn!(user_id = created.id, %error, "设置 Linux 账号密码失败，回滚用户创建");
         let _ = identity_sync::remove_user(&state, created.id).await;
+        if linux_created {
+            let _ = identity_sync::delete_linux_user(&state, &created).await;
+        }
         let _ = users::delete_record(&state.db, created.id).await;
         return Err(error);
     }
@@ -317,6 +331,15 @@ pub async fn update_user(
     };
 
     let updated = users::update(&state.db, id, patch).await?;
+    if identity_changed {
+        if let Err(error) = identity_sync::sync_linux_user(&state, &current, &updated).await {
+            tracing::warn!(user_id = updated.id, %error, "同步 Linux 账号改名/ID 失败，回滚用户更新");
+            if let Err(rollback_error) = users::restore(&state.db, &current).await {
+                tracing::error!(user_id = updated.id, %rollback_error, "回滚用户记录失败");
+            }
+            return Err(error);
+        }
+    }
     let ticket = updated
         .host_uid
         .zip(updated.host_gid)
@@ -340,6 +363,7 @@ pub async fn update_user(
                     "身份映射同步失败且回滚用户更新失败"
                 ),
             }
+            let _ = identity_sync::sync_linux_user(&state, &updated, &current).await;
             return Err(error);
         }
     }
@@ -353,6 +377,9 @@ pub async fn update_user(
                 %rollback_error,
                 "Linux 改密失败且回滚用户记录失败"
             );
+        }
+        if identity_changed {
+            let _ = identity_sync::sync_linux_user(&state, &updated, &current).await;
         }
         return Err(error);
     }
@@ -469,6 +496,8 @@ pub async fn delete_user(
         }
     }
 
+    let deletable = users::validate_delete(&state.db, user.id).await?;
+    identity_sync::delete_linux_user(&state, &deletable).await?;
     users::delete(&state.db, user.id).await?;
     if let Err(error) = identity_sync::remove_user(&state, user.id).await {
         identity_sync::warn_sync(&user, &error);
