@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use ovonas_common::audit::{Actor, AuditEvent, AuditOutcome, AuditSource};
 use ovonas_common::rpc::{
-    Request, RpcRequest, RpcResult, StorageAutoUnmountParams, StorageListDevicesParams,
+    Request, RpcRequest, RpcResult, StorageAutoMountParams, StorageAutoUnmountParams,
+    StorageDeviceId, StorageFilesystem, StorageListDevicesParams,
 };
+use ovonas_storage::filesystem::FilesystemKind;
 use ovonas_storage::pool::PoolStatus;
 use serde_json::json;
 use sqlx::Row;
@@ -20,9 +22,12 @@ use crate::app::AppState;
 /// 检测周期（秒）。
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
-/// 启动后台监控循环；首次检测立即执行。
+/// 启动后台监控循环：先尝试自动挂载上次在线且成员齐全的池，再进入周期检测。
 pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        if let Err(error) = auto_mount_startup(&state).await {
+            tracing::warn!(%error, "启动时自动挂载存储池失败");
+        }
         let mut interval = tokio::time::interval(CHECK_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -32,6 +37,113 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
             }
         }
     })
+}
+
+async fn list_device_presence(state: &AppState) -> Result<HashSet<String>, String> {
+    let response = state
+        .helper
+        .call(&Request::new(RpcRequest::StorageListDevices(
+            StorageListDevicesParams {
+                include_smart: Some(false),
+            },
+        )))
+        .await
+        .map_err(|error| format!("Helper 设备列表失败：{error}"))?;
+    match response {
+        RpcResult::StorageDevices(list) => {
+            let mut present = HashSet::new();
+            for device in list.items {
+                present.insert(device.id);
+                if let Some(stable_id) = device.stable_id {
+                    present.insert(stable_id);
+                }
+            }
+            Ok(present)
+        }
+        RpcResult::Denied(problem) => Err(format!("Helper 拒绝设备列表：{}", problem.message)),
+        other => Err(format!("Helper 返回了意外的设备列表结果：{other:?}")),
+    }
+}
+
+/// Core 启动时自动挂载：仅处理上次处于 `online`、所有成员盘当前都在线的池。
+/// 不自动挂载用户主动卸载（unmounted）、成员缺失或缺失恢复后的池。
+async fn auto_mount_startup(state: &AppState) -> Result<(), String> {
+    let pools = state
+        .storage
+        .list()
+        .await
+        .map_err(|error| format!("读取存储池列表失败：{error}"))?;
+    if pools.is_empty() {
+        return Ok(());
+    }
+    let present = list_device_presence(state).await?;
+    for pool in pools {
+        if pool.status != PoolStatus::Online {
+            continue;
+        }
+        if !pool
+            .members
+            .iter()
+            .all(|member| present.contains(&member.stable_id))
+        {
+            // 成员缺失由周期检测标记离线并告警，不在此冒险挂载。
+            continue;
+        }
+        let devices: Vec<StorageDeviceId> = pool
+            .members
+            .iter()
+            .filter_map(|member| StorageDeviceId::from_path(&member.stable_id))
+            .collect();
+        if devices.len() != pool.members.len() {
+            tracing::warn!(pool = %pool.name, "存储池成员标识非法，跳过自动挂载");
+            continue;
+        }
+        let filesystem = match pool.filesystem {
+            FilesystemKind::Ext4 => StorageFilesystem::Ext4,
+            FilesystemKind::Btrfs => StorageFilesystem::Btrfs,
+        };
+        let params = StorageAutoMountParams {
+            pool_id: pool.id.to_string(),
+            pool_name: pool.name.clone(),
+            filesystem,
+            fs_uuid: pool.fs_uuid.clone(),
+            mount_path: pool.mount_path.clone(),
+            devices,
+        };
+        let response = state
+            .helper
+            .call(&Request::new(RpcRequest::StorageAutoMount(params)))
+            .await;
+        let (ok, error) = match response {
+            Ok(RpcResult::StorageOperation(_)) => (true, None),
+            Ok(RpcResult::Denied(problem)) => (false, Some(problem.message)),
+            Ok(other) => (false, Some(format!("意外的自动挂载响应：{other:?}"))),
+            Err(error) => (false, Some(error.to_string())),
+        };
+        let audit = AuditEvent::new(
+            AuditSource::Core,
+            Actor::system(),
+            "storage.pool.auto_mount",
+        )
+        .with_target(pool.id.to_string())
+        .with_outcome(if ok {
+            AuditOutcome::Success
+        } else {
+            AuditOutcome::Failure
+        })
+        .with_detail(json!({
+            "pool": pool.name,
+            "mount_path": pool.mount_path,
+            "error": error,
+        }));
+        state.audit.record_lossy(&audit).await;
+        if ok {
+            tracing::info!(pool = %pool.name, mount_path = %pool.mount_path, "存储池启动自动挂载成功");
+        } else {
+            tracing::warn!(pool = %pool.name, error = ?error, "存储池启动自动挂载失败");
+        }
+    }
+    Ok(())
 }
 
 fn display_device(stable_id: &str) -> String {

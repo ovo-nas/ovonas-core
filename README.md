@@ -14,6 +14,7 @@ ovoNAS Core：非特权 API 服务、会话与 RBAC、任务调度、文件与�
 - `audit.rs`：SQLite + JSONL 双写、过滤/分页/计数/清空。
 - `settings.rs`：白名单设置校验与 Helper 落盘。
 - `identity_sync.rs`：启动时用户映射对账。
+- `storage_monitor.rs`：启动自动挂载上次在线且成员齐全的存储池；周期检测离线成员自动卸载与挂载状态校正。
 - `catalog.rs`：本地 Compose Catalog 与结构化 YAML 风险扫描；部署接口当前未启用。
 - `db.rs`：SQLite 迁移与升级前 `VACUUM INTO` 备份。
 
