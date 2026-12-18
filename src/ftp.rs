@@ -148,13 +148,6 @@ impl Authenticator for FtpAuth {
             }
         };
         let Some(user) = user else {
-            if let Some(password) = creds.password.clone() {
-                let secret = ovonas_common::secret::SecretString::new(password);
-                let _ = tokio::task::spawn_blocking(move || {
-                    crate::session::password::dummy_verify(&secret)
-                })
-                .await;
-            }
             self.state.throttle.record_failure(username);
             audit_auth(&self.state, username, AuditOutcome::Failure).await;
             return Err(AuthenticationError::BadUser);
@@ -169,22 +162,19 @@ impl Authenticator for FtpAuth {
             return Err(AuthenticationError::BadPassword);
         };
         let secret = ovonas_common::secret::SecretString::new(password);
-        let hash = user.password_hash.clone();
-        let ok = tokio::task::spawn_blocking(move || {
-            crate::session::password::verify_password(&secret, &hash).unwrap_or(false)
-        })
-        .await
-        .map_err(|_| AuthenticationError::BadPassword)?;
-        if ok {
-            self.state.throttle.record_success(username);
-            audit_auth(&self.state, username, AuditOutcome::Success).await;
-            Ok(Principal {
-                username: username.to_owned(),
-            })
-        } else {
-            self.state.throttle.record_failure(username);
-            audit_auth(&self.state, username, AuditOutcome::Failure).await;
-            Err(AuthenticationError::BadPassword)
+        match crate::linux_auth::authenticate(&self.state, username, &secret).await {
+            Ok(()) => {
+                self.state.throttle.record_success(username);
+                audit_auth(&self.state, username, AuditOutcome::Success).await;
+                Ok(Principal {
+                    username: username.to_owned(),
+                })
+            }
+            Err(_) => {
+                self.state.throttle.record_failure(username);
+                audit_auth(&self.state, username, AuditOutcome::Failure).await;
+                Err(AuthenticationError::BadPassword)
+            }
         }
     }
 }

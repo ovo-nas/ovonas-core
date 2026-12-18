@@ -66,7 +66,9 @@ pub async fn create_admin(
         ));
     }
 
+    users::validate_password(&payload.password)?;
     let smb_password = payload.password.clone();
+    let linux_password = payload.password;
     let new_user = NewUser {
         username: payload.username.trim().to_owned(),
         display_name: payload
@@ -77,16 +79,22 @@ pub async fn create_admin(
         // 首次引导默认映射到常见宿主机管理员 UID/GID；可在用户页修改。
         host_uid: Some(payload.host_uid.unwrap_or(1000)),
         host_gid: Some(payload.host_gid.unwrap_or(1000)),
-        password: payload.password,
         disabled: false,
         is_super_admin: true,
     };
-    let created = users::create(&state.db, new_user, &state.config.auth.argon2).await?;
+    let created = users::create(&state.db, new_user).await?;
     if let Err(error) = crate::identity_sync::sync_user(&state, &created).await {
         crate::identity_sync::warn_sync(&created, &error);
+        let _ = users::delete_record(&state.db, created.id).await;
+        return Err(error);
     }
-    if let Err(error) = crate::identity_sync::sync_credential(&state, &created).await {
-        crate::identity_sync::warn_credential(&created, &error);
+    if let Err(error) =
+        crate::identity_sync::set_linux_password(&state, &created, &linux_password).await
+    {
+        tracing::warn!(user_id = created.id, %error, "初始化设置 Linux 账号密码失败，回滚");
+        let _ = crate::identity_sync::remove_user(&state, created.id).await;
+        let _ = users::delete_record(&state.db, created.id).await;
+        return Err(error);
     }
     if state.config.shares.smb_enabled
         && let Err(error) = crate::smb::set_password(&state, created.id, smb_password).await

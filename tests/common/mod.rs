@@ -8,16 +8,23 @@
 // 测试代码允许 unwrap/expect（业务代码禁止）。
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use ovonas_common::auth::Role;
-use ovonas_common::config::{Argon2Config, Config};
-use ovonas_common::secret::SecretString;
+use ovonas_common::config::Config;
+use ovonas_common::error::{Problem, codes};
+use ovonas_common::rpc::{
+    IdentityOperationResult, Request as RpcRequestEnvelope, RpcRequest, RpcResult, UserAuthResult,
+    UserPasswordResult,
+};
 use ovonas_core::clock::ManualClock;
 use ovonas_core::{AppState, db, router, session};
+use ovonas_rpc::server::{ServerConfig as RpcServerConfig, serve};
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -27,6 +34,159 @@ pub const ADMIN_PASSWORD: &str = "admin-password";
 pub const VIEWER_PASSWORD: &str = "viewer-password";
 /// 测试用 Operator 账号密码。
 pub const OPERATOR_PASSWORD: &str = "operator-password";
+
+#[derive(Clone, Default)]
+struct MockHelper {
+    credentials: Arc<Mutex<HashMap<String, String>>>,
+    identities: Arc<Mutex<HashMap<i64, String>>>,
+}
+
+impl MockHelper {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn seed_credentials<I>(&self, entries: I)
+    where
+        I: IntoIterator<Item = (&'static str, &'static str)>,
+    {
+        let mut credentials = self.credentials.lock().expect("mock credentials lock");
+        for (username, password) in entries {
+            credentials.insert(username.to_owned(), password.to_owned());
+        }
+    }
+
+    fn allowed_uid() -> u32 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::metadata("/proc/self")
+                .map(|m| m.uid())
+                .unwrap_or(0)
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    }
+
+    async fn spawn(self, socket_path: std::path::PathBuf) {
+        let creds = Arc::clone(&self.credentials);
+        let ids = Arc::clone(&self.identities);
+        tokio::spawn(async move {
+            let handler = move |request: RpcRequestEnvelope| {
+                let creds = Arc::clone(&creds);
+                let ids = Arc::clone(&ids);
+                async move {
+                    let id = request.id();
+                    match request.body {
+                        RpcRequest::UserAuthenticate(params) => {
+                            let username = params.username.trim().to_owned();
+                            let password = params.password.expose().to_owned();
+                            let ok = creds
+                                .lock()
+                                .expect("mock credentials lock")
+                                .get(&username)
+                                .is_some_and(|stored| stored == &password);
+                            if ok {
+                                let user_id = ids
+                                    .lock()
+                                    .expect("mock identities lock")
+                                    .iter()
+                                    .find_map(|(uid, name)| (name == &username).then_some(*uid))
+                                    .unwrap_or(0);
+                                ovonas_common::rpc::Response::ok(
+                                    id,
+                                    RpcResult::UserAuthenticated(UserAuthResult {
+                                        user_id,
+                                        uid: 1000,
+                                        gid: 1000,
+                                        username: username.clone(),
+                                        host_username: username,
+                                    }),
+                                )
+                            } else {
+                                ovonas_common::rpc::Response::denied(
+                                    id,
+                                    Problem::new(codes::UNAUTHENTICATED, "用户名或密码错误"),
+                                )
+                            }
+                        }
+                        RpcRequest::UserSetPassword(params) => {
+                            let username = ids
+                                .lock()
+                                .expect("mock identities lock")
+                                .get(&params.user_id)
+                                .cloned()
+                                .unwrap_or_else(|| format!("u{}", params.user_id));
+                            creds
+                                .lock()
+                                .expect("mock credentials lock")
+                                .insert(username.clone(), params.password.expose().to_owned());
+                            ovonas_common::rpc::Response::ok(
+                                id,
+                                RpcResult::UserPasswordChanged(UserPasswordResult {
+                                    user_id: params.user_id,
+                                    username: username.clone(),
+                                    host_username: username,
+                                }),
+                            )
+                        }
+                        RpcRequest::IdentityPut(params) => {
+                            let mut ids = ids.lock().expect("mock identities lock");
+                            if let Some(old) =
+                                ids.insert(params.entry.user_id, params.entry.username.clone())
+                                && old != params.entry.username
+                            {
+                                let mut creds = creds.lock().expect("mock credentials lock");
+                                if let Some(password) = creds.remove(&old) {
+                                    creds.insert(params.entry.username.clone(), password);
+                                }
+                            }
+                            ovonas_common::rpc::Response::ok(
+                                id,
+                                RpcResult::Identity(IdentityOperationResult::Entry(params.entry)),
+                            )
+                        }
+                        RpcRequest::IdentityRemove(params) => {
+                            let old = ids
+                                .lock()
+                                .expect("mock identities lock")
+                                .remove(&params.user_id);
+                            if let Some(username) = old {
+                                creds
+                                    .lock()
+                                    .expect("mock credentials lock")
+                                    .remove(&username);
+                            }
+                            ovonas_common::rpc::Response::ok(
+                                id,
+                                RpcResult::Identity(IdentityOperationResult::Removed),
+                            )
+                        }
+                        RpcRequest::IdentityList(_) => ovonas_common::rpc::Response::ok(
+                            id,
+                            RpcResult::Identity(IdentityOperationResult::Listing(Vec::new())),
+                        ),
+                        _ => ovonas_common::rpc::Response::denied(
+                            id,
+                            Problem::new(codes::UNAVAILABLE, "测试 Mock Helper 不支持此方法"),
+                        ),
+                    }
+                }
+            };
+            let _ = serve(
+                RpcServerConfig {
+                    socket_path,
+                    allowed_uid: Self::allowed_uid(),
+                    socket_mode: 0o600,
+                },
+                handler,
+            )
+            .await;
+        });
+    }
+}
 
 /// 解析后的响应。
 #[derive(Debug)]
@@ -88,15 +248,25 @@ impl TestApp {
         config.database.path = dir.path().join("ovonas.db");
         config.database.backup_dir = dir.path().join("backups");
         config.web.dist_dir = dir.path().join("web");
-        // 测试里用最低 Argon2 代价，否则每个测试都要多花几十毫秒。
-        config.auth.argon2 = Argon2Config {
-            m_cost_kib: 4_096,
-            t_cost: 1,
-            p_cost: 1,
-        };
-        // Helper 不存在：健康检查应返回 degraded，业务接口返回 503。
         config.helper.socket = dir.path().join("helper.sock");
         config.helper.timeout_ms = 200;
+        let euid = MockHelper::allowed_uid();
+        config.helper.peer_uid = euid;
+        config.helper.allow_non_root = euid != 0;
+
+        let mock = MockHelper::new();
+        mock.seed_credentials([
+            ("admin", ADMIN_PASSWORD),
+            ("viewer", VIEWER_PASSWORD),
+            ("operator", OPERATOR_PASSWORD),
+        ]);
+        mock.spawn(config.helper.socket.clone()).await;
+        for _ in 0..200 {
+            if config.helper.socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         let pool = db::connect(&config.database).await.expect("连接数据库");
         db::migrate(&pool).await.expect("执行迁移");
@@ -124,40 +294,21 @@ impl TestApp {
     }
 
     async fn seed(&self) {
-        let argon2 = &self.state.config.auth.argon2;
         session::admin::upsert_user(
             &self.state.db,
             "admin",
-            &SecretString::new(ADMIN_PASSWORD),
             Role::Administrator,
             Some(1000),
             Some(1000),
-            argon2,
         )
         .await
         .expect("创建管理员");
-        session::admin::upsert_user(
-            &self.state.db,
-            "viewer",
-            &SecretString::new(VIEWER_PASSWORD),
-            Role::ReadOnly,
-            None,
-            None,
-            argon2,
-        )
-        .await
-        .expect("创建只读账号");
-        session::admin::upsert_user(
-            &self.state.db,
-            "operator",
-            &SecretString::new(OPERATOR_PASSWORD),
-            Role::Operator,
-            None,
-            None,
-            argon2,
-        )
-        .await
-        .expect("创建 Operator 账号");
+        session::admin::upsert_user(&self.state.db, "viewer", Role::ReadOnly, None, None)
+            .await
+            .expect("创建只读账号");
+        session::admin::upsert_user(&self.state.db, "operator", Role::Operator, None, None)
+            .await
+            .expect("创建 Operator 账号");
     }
 
     /// 模拟进程重启：关闭连接池，再用同一个数据库文件重建 `AppState`。

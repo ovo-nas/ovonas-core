@@ -13,8 +13,9 @@
 use ovonas_common::error::Problem;
 use ovonas_common::rpc::{
     IdentityEntry, IdentityOperationResult, IdentityPutParams, IdentityRemoveParams, Request,
-    RpcRequest, RpcResult, TicketUse, UserCredentialPutParams, UserCredentialResult,
+    RpcRequest, RpcResult, TicketUse, UserPasswordResult, UserSetPasswordParams,
 };
+use ovonas_common::secret::SecretString;
 
 use crate::app::AppState;
 use crate::error::ApiError;
@@ -60,42 +61,35 @@ pub async fn sync_user_with_ticket(
     Ok(())
 }
 
-async fn call_credential(
+async fn call_password_rpc(
     state: &AppState,
     request: RpcRequest,
-) -> Result<UserCredentialResult, ApiError> {
+) -> Result<UserPasswordResult, ApiError> {
     match state.helper.call(&Request::new(request)).await {
-        Ok(RpcResult::Credential(result)) => Ok(result),
+        Ok(RpcResult::UserPasswordChanged(result)) => Ok(result),
         Ok(other) => Err(ApiError::internal(format!(
-            "Helper 返回了非凭据结果：{other:?}"
+            "Helper 返回了非密码修改结果：{other:?}"
         ))),
         Err(ovonas_rpc::ClientError::Denied(problem)) => Err(ApiError::from_problem(problem)),
         Err(error) => Err(ApiError::unavailable(error.to_string())),
     }
 }
 
-/// 同步用户的 Argon2 凭据哈希到 Helper，供二次认证与 Web 登录共用同一密码。
-pub async fn sync_credential(state: &AppState, user: &UserRecord) -> Result<(), ApiError> {
-    call_credential(
+/// 通过 Helper `chpasswd` 修改映射宿主机 Linux 账号的密码（Web/SMB/二次认证统一来源）。
+pub async fn set_linux_password(
+    state: &AppState,
+    user: &UserRecord,
+    password: &SecretString,
+) -> Result<(), ApiError> {
+    call_password_rpc(
         state,
-        RpcRequest::UserCredentialPut(UserCredentialPutParams {
+        RpcRequest::UserSetPassword(UserSetPasswordParams {
             user_id: user.id,
-            username: user.username.clone(),
-            password_hash: user.password_hash.clone(),
+            password: password.clone(),
         }),
     )
     .await?;
     Ok(())
-}
-
-/// 凭据同步失败告警（不包含哈希与密码）。
-pub fn warn_credential(user: &UserRecord, error: &ApiError) {
-    tracing::warn!(
-        user_id = user.id,
-        username = %user.username,
-        error = %error.problem(),
-        "Helper 账号凭据同步失败；二次认证可能暂时回退到 PAM"
-    );
 }
 
 /// 同步一个用户的映射（对账/首次引导，不带票据；Helper 会要求幂等或引导例外）。
@@ -125,8 +119,6 @@ pub async fn reconcile(state: &AppState) {
 
     let mut synced = 0usize;
     let mut failed = 0usize;
-    let mut credentials_synced = 0usize;
-    let mut credentials_failed = 0usize;
     for user in &users {
         match sync_user(state, user).await {
             Ok(()) => synced += 1,
@@ -140,21 +132,8 @@ pub async fn reconcile(state: &AppState) {
                 );
             }
         }
-        match sync_credential(state, user).await {
-            Ok(()) => credentials_synced += 1,
-            Err(error) => {
-                credentials_failed += 1;
-                warn_credential(user, &error);
-            }
-        }
     }
-    tracing::info!(
-        synced,
-        failed,
-        credentials_synced,
-        credentials_failed,
-        "Helper 身份映射与账号凭据对账完成"
-    );
+    tracing::info!(synced, failed, "Helper 身份映射对账完成");
 }
 
 /// 把同步错误压缩成一行日志（不包含 uid 以外的敏感信息）。

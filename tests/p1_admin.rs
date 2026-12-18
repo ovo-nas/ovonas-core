@@ -104,7 +104,6 @@ async fn administrator_can_create_read_update_users() {
             username: Some("admin".to_owned()),
             ..Default::default()
         },
-        &app.state.config.auth.argon2,
     )
     .await
     .expect_err("重名必须拒绝");
@@ -635,7 +634,6 @@ async fn super_admin_cannot_be_deleted_disabled_or_demoted() {
             role: Some(ovonas_common::auth::Role::Operator),
             ..Default::default()
         },
-        &app.state.config.auth.argon2,
     )
     .await
     .expect_err("超级管理员不可降级");
@@ -648,7 +646,6 @@ async fn super_admin_cannot_be_deleted_disabled_or_demoted() {
             disabled: Some(true),
             ..Default::default()
         },
-        &app.state.config.auth.argon2,
     )
     .await
     .expect_err("超级管理员不可禁用");
@@ -666,7 +663,6 @@ async fn super_admin_cannot_be_deleted_disabled_or_demoted() {
             display_name: Some("Root Admin".to_owned()),
             ..Default::default()
         },
-        &app.state.config.auth.argon2,
     )
     .await
     .expect("超级管理员可修改昵称");

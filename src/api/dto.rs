@@ -300,7 +300,7 @@ pub struct AuditEventList {
 // P1：用户与组
 // ---------------------------------------------------------------------------
 
-/// 管理视图里的用户。**不包含** `password_hash`。
+/// 管理视图里的用户（密码由映射的宿主机 Linux 账号管理，不在此返回）。
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ManagedUserView {
     pub id: i64,
@@ -399,7 +399,7 @@ pub struct UpdateUserRequest {
     pub host_gid: Option<u32>,
     #[serde(default)]
     pub disabled: Option<bool>,
-    /// 新密码；设置后立即生效并吊销该用户现有会话。
+    /// 新密码；通过 Helper `chpasswd` 更新映射的宿主机 Linux 账号，并吊销该用户现有会话。
     #[serde(default)]
     #[schema(value_type = Option<String>, format = Password)]
     pub password: Option<SecretString>,

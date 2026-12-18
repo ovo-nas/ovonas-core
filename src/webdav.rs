@@ -273,10 +273,6 @@ async fn authenticate(
         }
     };
     let Some(user) = user else {
-        let secret = SecretString::new(password.to_owned());
-        let _ =
-            tokio::task::spawn_blocking(move || crate::session::password::dummy_verify(&secret))
-                .await;
         state.throttle.record_failure(username);
         audit_auth(state, username, AuditOutcome::Failure).await;
         return Err(());
@@ -287,20 +283,17 @@ async fn authenticate(
         return Err(());
     }
     let secret = SecretString::new(password.to_owned());
-    let hash = user.password_hash.clone();
-    let ok = tokio::task::spawn_blocking(move || {
-        crate::session::password::verify_password(&secret, &hash).unwrap_or(false)
-    })
-    .await
-    .map_err(|_| ())?;
-    if ok {
-        state.throttle.record_success(username);
-        audit_auth(state, username, AuditOutcome::Success).await;
-        Ok(user)
-    } else {
-        state.throttle.record_failure(username);
-        audit_auth(state, username, AuditOutcome::Failure).await;
-        Err(())
+    match crate::linux_auth::authenticate(state, username, &secret).await {
+        Ok(()) => {
+            state.throttle.record_success(username);
+            audit_auth(state, username, AuditOutcome::Success).await;
+            Ok(user)
+        }
+        Err(_) => {
+            state.throttle.record_failure(username);
+            audit_auth(state, username, AuditOutcome::Failure).await;
+            Err(())
+        }
     }
 }
 

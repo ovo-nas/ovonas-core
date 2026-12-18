@@ -81,7 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState::new(Arc::new(config.clone()), pool).with_config_path(args.config.clone());
 
     // P0 调试入口：admin_users 为空且设置了环境变量时创建一个管理员。
-    match session::admin::bootstrap_from_env(&state.db, &config.auth.argon2).await {
+    match session::admin::bootstrap_from_env(&state.db).await {
         Ok(Some(username)) => tracing::warn!(
             %username,
             "已按环境变量创建初始管理员（仅调试用，请尽快通过 CLI 重设密码）"

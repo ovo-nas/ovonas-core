@@ -6,19 +6,15 @@
 //! `bootstrap_from_env` 只是调试入口。
 
 use ovonas_common::auth::Role;
-use ovonas_common::config::Argon2Config;
-use ovonas_common::secret::SecretString;
 use sqlx::{Row, SqlitePool};
 
 use crate::error::ApiError;
-use crate::session::password::hash_password;
 
 /// 数据库中的管理员记录。
 #[derive(Debug, Clone)]
 pub struct AdminUser {
     pub id: i64,
     pub username: String,
-    pub password_hash: String,
     pub role: Role,
     /// 同一人的宿主机 sudo 用户 uid（二次认证时用于审计）。
     pub host_uid: Option<u32>,
@@ -31,12 +27,11 @@ pub async fn find_by_username(
     pool: &SqlitePool,
     username: &str,
 ) -> Result<Option<AdminUser>, sqlx::Error> {
-    let row = sqlx::query(
-        "SELECT id, username, password_hash, role, host_uid, disabled FROM users WHERE username = ?1",
-    )
-    .bind(username)
-    .fetch_optional(pool)
-    .await?;
+    let row =
+        sqlx::query("SELECT id, username, role, host_uid, disabled FROM users WHERE username = ?1")
+            .bind(username)
+            .fetch_optional(pool)
+            .await?;
 
     let Some(row) = row else {
         return Ok(None);
@@ -46,7 +41,6 @@ pub async fn find_by_username(
     Ok(Some(AdminUser {
         id: row.try_get("id")?,
         username: row.try_get("username")?,
-        password_hash: row.try_get("password_hash")?,
         // 未知角色按最小权限处理（fail-closed）。
         role: role.parse::<Role>().unwrap_or(Role::ReadOnly),
         host_uid: row
@@ -56,30 +50,24 @@ pub async fn find_by_username(
     }))
 }
 
-/// 创建（或覆盖）一个账号；返回数据库 id。
+/// 创建（或覆盖）一个账号元数据；返回数据库 id。
+/// 密码不在 Core 保存，由映射的宿主机 Linux 账号管理。
 pub async fn upsert_user(
     pool: &SqlitePool,
     username: &str,
-    password: &SecretString,
     role: Role,
     host_uid: Option<u32>,
     host_gid: Option<u32>,
-    argon2: &Argon2Config,
 ) -> Result<i64, ApiError> {
     let username = username.trim();
     if username.is_empty() {
         return Err(ApiError::validation("用户名不能为空", "username"));
     }
-
-    let password_hash = hash_password(password, argon2)
-        .map_err(|error| ApiError::internal(format!("密码哈希失败：{error}")))?;
     let now = chrono::Utc::now().to_rfc3339();
-
     sqlx::query(
-        "INSERT INTO users (username, password_hash, role, host_uid, host_gid, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) \
+        "INSERT INTO users (username, role, host_uid, host_gid, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
          ON CONFLICT (username) DO UPDATE SET \
-            password_hash = excluded.password_hash, \
             role = excluded.role, \
             host_uid = COALESCE(excluded.host_uid, users.host_uid), \
             host_gid = COALESCE(excluded.host_gid, users.host_gid), \
@@ -87,7 +75,6 @@ pub async fn upsert_user(
             updated_at = excluded.updated_at",
     )
     .bind(username)
-    .bind(password_hash)
     .bind(role.as_str())
     .bind(host_uid.map(i64::from))
     .bind(host_gid.map(i64::from))
@@ -95,7 +82,6 @@ pub async fn upsert_user(
     .execute(pool)
     .await
     .map_err(ApiError::from)?;
-
     let row = sqlx::query("SELECT id FROM users WHERE username = ?1")
         .bind(username)
         .fetch_one(pool)
@@ -119,10 +105,7 @@ pub async fn count(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
 ///
 /// 这不是正式安装流程——安装脚本 / `ovocli` 才是；密码只读环境变量、不落日志，
 /// 创建后建议立刻用 CLI 重新设置。返回新建的用户名。
-pub async fn bootstrap_from_env(
-    pool: &SqlitePool,
-    argon2: &Argon2Config,
-) -> Result<Option<String>, ApiError> {
+pub async fn bootstrap_from_env(pool: &SqlitePool) -> Result<Option<String>, ApiError> {
     // 开发者体验：允许显式映射宿主机 UID/GID，文件浏览器才能以真实身份执行。
     let host_uid = std::env::var("OVONAS_BOOTSTRAP_ADMIN_UID")
         .ok()
@@ -158,17 +141,11 @@ pub async fn bootstrap_from_env(
     }
     let username =
         std::env::var("OVONAS_BOOTSTRAP_ADMIN_USER").unwrap_or_else(|_| "admin".to_owned());
-    let secret = SecretString::new(password);
-    upsert_user(
-        pool,
-        &username,
-        &secret,
-        Role::Administrator,
-        host_uid,
-        host_gid,
-        argon2,
-    )
-    .await?;
+    // 统一认证后密码由映射的宿主机 Linux 账号管理；调试引导不再接收独立密码。
+    tracing::warn!(
+        "OVONAS_BOOTSTRAP_ADMIN_PASSWORD 已忽略：请通过首次安装向导并设置映射 Linux 账号密码"
+    );
+    upsert_user(pool, &username, Role::Administrator, host_uid, host_gid).await?;
     // 调试/首次环境变量引导创建的管理员同样作为受保护的超级管理员。
     sqlx::query(
         "UPDATE users SET is_super_admin = 1 \

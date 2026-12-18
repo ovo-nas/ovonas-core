@@ -16,7 +16,6 @@
 pub mod admin;
 pub mod cookie;
 pub mod login;
-pub mod password;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;

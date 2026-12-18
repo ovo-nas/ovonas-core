@@ -146,7 +146,9 @@ pub async fn create_user(
         None => Role::User,
     };
 
+    users::validate_password(&payload.password)?;
     let smb_password = payload.password.clone();
+    let linux_password = payload.password;
     let new = NewUser {
         username: payload.username.trim().to_owned(),
         display_name: payload
@@ -156,12 +158,11 @@ pub async fn create_user(
         role,
         host_uid: payload.host_uid,
         host_gid: payload.host_gid,
-        password: payload.password,
         disabled: payload.disabled.unwrap_or(false),
         is_super_admin: false,
     };
 
-    let created = users::create(&state.db, new, &state.config.auth.argon2).await?;
+    let created = users::create(&state.db, new).await?;
     let ticket = created
         .host_uid
         .zip(created.host_gid)
@@ -176,9 +177,14 @@ pub async fn create_user(
         });
     if let Err(error) = identity_sync::sync_user_with_ticket(&state, &created, ticket).await {
         identity_sync::warn_sync(&created, &error);
+        let _ = users::delete_record(&state.db, created.id).await;
+        return Err(error);
     }
-    if let Err(error) = identity_sync::sync_credential(&state, &created).await {
-        identity_sync::warn_credential(&created, &error);
+    if let Err(error) = identity_sync::set_linux_password(&state, &created, &linux_password).await {
+        tracing::warn!(user_id = created.id, %error, "设置 Linux 账号密码失败，回滚用户创建");
+        let _ = identity_sync::remove_user(&state, created.id).await;
+        let _ = users::delete_record(&state.db, created.id).await;
+        return Err(error);
     }
     if state.config.shares.smb_enabled
         && let Err(error) = crate::smb::set_password(&state, created.id, smb_password).await
@@ -292,6 +298,10 @@ pub async fn update_user(
     }
     let role = payload.role.as_deref().map(parse_role).transpose()?;
     let smb_password = payload.password.clone();
+    let linux_password = payload.password.clone();
+    if let Some(password) = &linux_password {
+        users::validate_password(password)?;
+    }
     let password_changed = payload.password.is_some();
     let role_changed = payload.role.is_some();
     let disabled_changed = payload
@@ -304,10 +314,9 @@ pub async fn update_user(
         host_uid: payload.host_uid,
         host_gid: payload.host_gid,
         disabled: payload.disabled,
-        password: payload.password,
     };
 
-    let updated = users::update(&state.db, id, patch, &state.config.auth.argon2).await?;
+    let updated = users::update(&state.db, id, patch).await?;
     let ticket = updated
         .host_uid
         .zip(updated.host_gid)
@@ -334,8 +343,18 @@ pub async fn update_user(
             return Err(error);
         }
     }
-    if let Err(error) = identity_sync::sync_credential(&state, &updated).await {
-        identity_sync::warn_credential(&updated, &error);
+    if let Some(password) = &linux_password
+        && let Err(error) = identity_sync::set_linux_password(&state, &updated, password).await
+    {
+        tracing::warn!(user_id = updated.id, %error, "修改 Linux 账号密码失败，回滚用户更新");
+        if let Err(rollback_error) = users::restore(&state.db, &current).await {
+            tracing::error!(
+                user_id = updated.id,
+                %rollback_error,
+                "Linux 改密失败且回滚用户记录失败"
+            );
+        }
+        return Err(error);
     }
     if password_changed || role_changed || disabled_changed || username_changed {
         let revoked = state.sessions.revoke_user(updated.id).await;

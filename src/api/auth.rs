@@ -26,7 +26,6 @@ use crate::error::ApiError;
 use crate::session::admin;
 use crate::session::cookie::{self, CSRF_HEADER, SESSION_COOKIE};
 use crate::session::login::locked_after_failure;
-use crate::session::password::{dummy_verify, verify_password};
 use crate::session::{Session, SessionUser};
 
 /// 已认证的请求主体。放进 handler 参数即表示"必须登录"。
@@ -158,23 +157,20 @@ pub async fn login(
     let found = admin::find_by_username(&state.db, &username).await?;
 
     let Some(user) = found else {
-        // 用户不存在时也跑一次同等代价的 Argon2，避免时间侧信道枚举用户名。
-        dummy_verify(&payload.password);
         record_login_failure(&state, &username, "用户不存在").await;
         return Err(invalid_credentials(&state, &username));
     };
 
-    let verified = match verify_password(&payload.password, &user.password_hash) {
-        Ok(ok) => ok,
-        Err(error) => {
-            tracing::error!(username = %username, %error, "密码哈希损坏");
-            false
+    match crate::linux_auth::authenticate(&state, &username, &payload.password).await {
+        Ok(()) => {}
+        Err(crate::linux_auth::LinuxAuthError::Rejected) => {
+            record_login_failure(&state, &username, "密码错误").await;
+            return Err(invalid_credentials(&state, &username));
         }
-    };
-
-    if !verified {
-        record_login_failure(&state, &username, "密码错误").await;
-        return Err(invalid_credentials(&state, &username));
+        Err(crate::linux_auth::LinuxAuthError::Unavailable(error)) => {
+            tracing::warn!(username = %username, "Linux PAM 登录校验不可用");
+            return Err(error);
+        }
     }
 
     if user.disabled {

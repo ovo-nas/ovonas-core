@@ -7,14 +7,12 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use ovonas_common::auth::Role;
-use ovonas_common::config::Argon2Config;
 use ovonas_common::error::codes;
 use ovonas_common::secret::SecretString;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};
 
 use crate::error::ApiError;
-use crate::session::password::hash_password;
 
 /// 密码长度下限（字符数）。
 pub const MIN_PASSWORD_LEN: usize = 8;
@@ -32,9 +30,9 @@ const DISPLAY_NAME_MAX: usize = 64;
 /// 组名最大长度。
 const GROUP_NAME_MAX: usize = 32;
 
-const COLUMNS: &str = "id, username, display_name, role, host_uid, host_gid, password_hash, disabled, is_super_admin, created_at, updated_at";
+const COLUMNS: &str = "id, username, display_name, role, host_uid, host_gid, disabled, is_super_admin, created_at, updated_at";
 
-/// 数据库中的用户记录。`password_hash` 只在本模块内使用，绝不出现在 API 视图里。
+/// 数据库中的用户记录（密码由映射的宿主机 Linux 账号管理，不在 Core 保存）。
 #[derive(Debug, Clone)]
 pub struct UserRecord {
     pub id: i64,
@@ -43,7 +41,6 @@ pub struct UserRecord {
     pub role: Role,
     pub host_uid: Option<u32>,
     pub host_gid: Option<u32>,
-    pub password_hash: String,
     pub disabled: bool,
     pub is_super_admin: bool,
     pub created_at: DateTime<Utc>,
@@ -58,7 +55,6 @@ pub struct NewUser {
     pub role: Role,
     pub host_uid: Option<u32>,
     pub host_gid: Option<u32>,
-    pub password: SecretString,
     pub disabled: bool,
     /// 仅首次安装（setup/admin）创建的首个管理员为 true。
     pub is_super_admin: bool,
@@ -73,7 +69,6 @@ pub struct UserPatch {
     pub host_uid: Option<u32>,
     pub host_gid: Option<u32>,
     pub disabled: Option<bool>,
-    pub password: Option<SecretString>,
 }
 
 /// 组。
@@ -160,6 +155,16 @@ pub fn validate_password(password: &SecretString) -> Result<(), ApiError> {
             format!("最多 {MAX_PASSWORD_LEN} 个字符"),
         ));
     }
+    if password
+        .expose()
+        .chars()
+        .any(|ch| matches!(ch, '\n' | '\r' | '\0'))
+    {
+        return Err(ApiError::validation(
+            "密码包含非法字符",
+            "密码不能包含换行或 NUL 字符",
+        ));
+    }
     Ok(())
 }
 
@@ -226,18 +231,13 @@ pub async fn list(
 }
 
 /// 创建用户。用户名已存在时返回 `user.username_taken`。
-pub async fn create(
-    pool: &SqlitePool,
-    new: NewUser,
-    argon2: &Argon2Config,
-) -> Result<UserRecord, ApiError> {
+pub async fn create(pool: &SqlitePool, new: NewUser) -> Result<UserRecord, ApiError> {
     validate_username(&new.username)?;
     validate_host_id(new.host_uid, "host_uid")?;
     validate_host_id(new.host_gid, "host_gid")?;
     if let Some(display) = &new.display_name {
         validate_display_name(display)?;
     }
-    validate_password(&new.password)?;
 
     if find_by_username(pool, &new.username)
         .await
@@ -256,25 +256,17 @@ pub async fn create(
         None => next_host_id(pool, "host_gid").await?,
     };
 
-    let config = argon2.clone();
-    let secret = new.password.clone();
-    let password_hash = tokio::task::spawn_blocking(move || hash_password(&secret, &config))
-        .await
-        .map_err(|error| ApiError::internal(format!("密码哈希任务异常：{error}")))?
-        .map_err(|error| ApiError::internal(format!("密码哈希失败：{error}")))?;
-
     let now = Utc::now().to_rfc3339();
     let result = sqlx::query(
         "INSERT INTO users \
-         (username, display_name, role, host_uid, host_gid, password_hash, disabled, is_super_admin, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9) RETURNING id",
+         (username, display_name, role, host_uid, host_gid, disabled, is_super_admin, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8) RETURNING id",
     )
     .bind(&new.username)
     .bind(new.display_name.as_deref().filter(|value| !value.trim().is_empty()))
     .bind(new.role.as_str())
     .bind(i64::from(host_uid))
     .bind(i64::from(host_gid))
-    .bind(password_hash)
     .bind(i64::from(new.disabled))
     .bind(i64::from(new.is_super_admin))
     .bind(now)
@@ -328,12 +320,7 @@ fn username_taken(username: &str) -> ApiError {
 }
 
 /// 更新用户；不允许把最后一个启用的管理员降级或停用。
-pub async fn update(
-    pool: &SqlitePool,
-    id: i64,
-    patch: UserPatch,
-    argon2: &Argon2Config,
-) -> Result<UserRecord, ApiError> {
+pub async fn update(pool: &SqlitePool, id: i64, patch: UserPatch) -> Result<UserRecord, ApiError> {
     let current = get(pool, id).await?;
 
     if current.is_super_admin {
@@ -368,23 +355,6 @@ pub async fn update(
     if let Some(display) = &patch.display_name {
         validate_display_name(display)?;
     }
-    if let Some(password) = &patch.password {
-        validate_password(password)?;
-    }
-
-    let password_hash = match patch.password.clone() {
-        Some(secret) => {
-            let config = argon2.clone();
-            Some(
-                tokio::task::spawn_blocking(move || hash_password(&secret, &config))
-                    .await
-                    .map_err(|error| ApiError::internal(format!("密码哈希任务异常：{error}")))?
-                    .map_err(|error| ApiError::internal(format!("密码哈希失败：{error}")))?,
-            )
-        }
-        None => None,
-    };
-
     let mut tx = pool.begin().await.map_err(ApiError::from)?;
     let now = Utc::now().to_rfc3339();
 
@@ -437,14 +407,6 @@ pub async fn update(
             .await
             .map_err(ApiError::from)?;
     }
-    if let Some(hash) = password_hash {
-        sqlx::query("UPDATE users SET password_hash = ?1 WHERE id = ?2")
-            .bind(hash)
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(ApiError::from)?;
-    }
     sqlx::query("UPDATE users SET updated_at = ?1 WHERE id = ?2")
         .bind(now)
         .bind(id)
@@ -460,20 +422,29 @@ pub async fn update(
 pub async fn restore(pool: &SqlitePool, original: &UserRecord) -> Result<(), ApiError> {
     sqlx::query(
         "UPDATE users SET username = ?1, display_name = ?2, role = ?3, host_uid = ?4, \
-         host_gid = ?5, password_hash = ?6, disabled = ?7, updated_at = ?8 WHERE id = ?9",
+         host_gid = ?5, disabled = ?6, updated_at = ?7 WHERE id = ?8",
     )
     .bind(&original.username)
     .bind(&original.display_name)
     .bind(original.role.as_str())
     .bind(original.host_uid.map(i64::from))
     .bind(original.host_gid.map(i64::from))
-    .bind(&original.password_hash)
     .bind(i64::from(original.disabled))
     .bind(original.updated_at.to_rfc3339())
     .bind(original.id)
     .execute(pool)
     .await
     .map_err(ApiError::from)?;
+    Ok(())
+}
+
+/// 物理删除刚创建但后续同步失败的用户记录（绕过"最后一个管理员"保护，仅供回滚使用）。
+pub async fn delete_record(pool: &SqlitePool, id: i64) -> Result<(), ApiError> {
+    sqlx::query("DELETE FROM users WHERE id = ?1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(ApiError::from)?;
     Ok(())
 }
 
@@ -735,7 +706,6 @@ fn decode_user(row: &SqliteRow) -> Result<UserRecord, sqlx::Error> {
         host_gid: row
             .try_get::<Option<i64>, _>("host_gid")?
             .and_then(|value| u32::try_from(value).ok()),
-        password_hash: row.try_get("password_hash")?,
         disabled: row.try_get::<i64, _>("disabled")? != 0,
         is_super_admin: row.try_get::<i64, _>("is_super_admin")? != 0,
         created_at: crate::audit::parse_rfc3339(&row.try_get::<String, _>("created_at")?)?,
