@@ -970,6 +970,18 @@ pub struct StorageActionRequest {
     pub operation_digest: Option<String>,
 }
 
+/// Btrfs 在线扩容请求。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StorageExpandRequest {
+    /// 新加入存储池的空白磁盘稳定标识（`/dev/disk/by-id/...`）。
+    pub device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = Password)]
+    pub ticket: Option<SecretString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_digest: Option<String>,
+}
+
 /// 磁盘清空请求。
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct StorageWipeRequest {

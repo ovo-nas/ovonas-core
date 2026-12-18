@@ -139,6 +139,7 @@ pub fn router() -> Router<AppState> {
         .route("/storage/pools/{id}/mount", post(storage::mount_pool))
         .route("/storage/pools/{id}/unmount", post(storage::unmount_pool))
         .route("/storage/pools/{id}/scrub", post(storage::scrub_pool))
+        .route("/storage/pools/{id}/expand", post(storage::expand_pool))
         .route("/storage/pools/{id}/destroy", post(storage::destroy_pool))
         .route("/tasks", get(tasks::list_tasks))
         .route("/tasks/{id}", get(tasks::get_task))

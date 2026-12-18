@@ -21,7 +21,8 @@ use ovonas_common::error::{Problem, codes};
 use ovonas_common::ids::{PoolId, UserId};
 use ovonas_common::rpc::{
     ConsumeTicketParams, OperationKind, Request, RpcRequest, RpcResult, StorageDeviceId,
-    StorageDeviceInfo, StorageListDevicesParams, TicketToken, storage_wipe_digest,
+    StorageDeviceInfo, StorageListDevicesParams, TicketToken, storage_btrfs_device_add_digest,
+    storage_btrfs_device_add_plan, storage_wipe_digest,
 };
 use ovonas_common::secret::SecretString;
 use ovonas_common::task::Task;
@@ -33,9 +34,9 @@ use serde_json::json;
 use crate::api::auth::AuthUser;
 use crate::api::dto::{
     PoolCapacityView, PoolDetailView, PoolList, PoolMemberDeviceView, PoolProfilesView, PoolView,
-    StorageCreateRequest, StorageDeviceList, StorageDeviceView, StorageImportRequest,
-    StorageImportSuggestion, StoragePlanRequest, StoragePlanResponse, StorageWipeRequest,
-    TaskAccepted,
+    StorageCreateRequest, StorageDeviceList, StorageDeviceView, StorageExpandRequest,
+    StorageImportRequest, StorageImportSuggestion, StoragePlanRequest, StoragePlanResponse,
+    StorageWipeRequest, TaskAccepted,
 };
 use crate::app::AppState;
 use crate::error::ApiError;
@@ -740,6 +741,7 @@ fn pool_action_payload(
         fs_uuid: record.fs_uuid.clone(),
         mount_path: record.mount_path.clone(),
         devices: record.member_paths(),
+        device: None,
         authorization: TaskAuthorization {
             op,
             target,
@@ -924,6 +926,164 @@ pub async fn scrub_pool(
             declared_digest: body.operation_digest.as_deref(),
             headers: &headers,
         },
+    )
+    .await
+}
+
+/// `POST /api/v1/storage/pools/{id}/expand`
+///
+/// 在线扩容已挂载的 Btrfs 存储池：向文件系统添加一块干净的空闲整盘。
+/// 需要 `StorageDestructive` 权限与 `storage.btrfs.device_add` 一次性票据。
+#[utoipa::path(
+    post,
+    path = "/api/v1/storage/pools/{id}/expand",
+    tag = "storage",
+    params(("id" = String, Path, description = "存储池 UUID")),
+    request_body = StorageExpandRequest,
+    responses(
+        (status = 202, description = "扩容任务已入队", body = TaskAccepted),
+        (status = 400, description = "设备标识或池状态不合法", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 401, description = "未认证", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "需要 Administrator / 票据无效", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 404, description = "存储池不存在", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 409, description = "设备已被占用或池未挂载", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
+pub async fn expand_pool(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    payload: Option<Json<StorageExpandRequest>>,
+) -> Result<(StatusCode, Json<TaskAccepted>), ApiError> {
+    auth.require(Permission::StorageDestructive)?;
+    let body = payload
+        .map(|Json(body)| body)
+        .ok_or_else(|| ApiError::validation("缺少请求体", "device"))?;
+    let record = load_pool(&state, &id).await?;
+    if record.filesystem.as_str() != "btrfs" {
+        return Err(ApiError::validation(
+            "只有 Btrfs 存储池支持在线扩容",
+            "filesystem",
+        ));
+    }
+    if record.status != PoolStatus::Online {
+        return Err(ApiError::conflict(
+            "存储池未挂载或状态异常",
+            "在线扩容需要存储池处于已挂载的在线状态",
+        ));
+    }
+    let device = StorageDeviceId::from_path(body.device.trim()).ok_or_else(|| {
+        ApiError::validation(
+            "device 必须是 /dev/disk/by-id/... 稳定标识",
+            body.device.trim(),
+        )
+    })?;
+    let device_path = device.as_path();
+    if record
+        .members
+        .iter()
+        .any(|member| member.stable_id == device_path)
+    {
+        return Err(ApiError::conflict("设备已经是该存储池的成员", device_path));
+    }
+    let all_pools = state.storage.list().await?;
+    for other in &all_pools {
+        if other.id != record.id
+            && other
+                .members
+                .iter()
+                .any(|member| member.stable_id == device_path)
+        {
+            return Err(ApiError::conflict(
+                "设备已被其他存储池使用",
+                format!("{} 属于存储池 {}", device_path, other.name),
+            ));
+        }
+    }
+
+    // Core 预检空盘状态；Helper 执行前还会独立重扫复检。
+    let devices = helper_devices(&state, false).await?;
+    let info = devices
+        .iter()
+        .find(|item| {
+            item.id == device_path || item.stable_id.as_deref() == Some(device_path.as_str())
+        })
+        .ok_or_else(|| {
+            ApiError::from_problem(
+                Problem::new(codes::STORAGE_DEVICE_UNKNOWN, "设备不存在或稳定标识已失效")
+                    .with_detail(device_path.clone()),
+            )
+        })?;
+    if !matches!(info.kind.as_str(), "disk" | "virtual") {
+        return Err(ApiError::validation(
+            "只能向 Btrfs 池添加整块空闲磁盘",
+            &info.kind,
+        ));
+    }
+    if info.system_disk || info.locked {
+        return Err(ApiError::from_problem(
+            Problem::new(
+                codes::STORAGE_DEVICE_PROTECTED,
+                "目标设备被系统盘保护策略锁定",
+            )
+            .with_detail(device_path),
+        ));
+    }
+    if info.mounted || info.in_use_by.is_some() {
+        return Err(ApiError::from_problem(
+            Problem::new(codes::STORAGE_DEVICE_BUSY, "目标设备正在被使用或已挂载")
+                .with_detail(device_path),
+        ));
+    }
+    if info.filesystem_uuid.is_some() {
+        return Err(ApiError::conflict(
+            "目标设备上已有文件系统签名",
+            format!("{device_path} 请先擦除签名后再用于扩容"),
+        ));
+    }
+
+    let target = ovonas_common::rpc::storage_pool_id_target(&record.id.to_string());
+    let plan = storage_btrfs_device_add_plan(&record.id.to_string(), &device_path);
+    let digest = storage_btrfs_device_add_digest(&record.id.to_string(), &device_path);
+    verify_declared_digest(body.operation_digest.as_deref(), &digest, &target)?;
+    let ticket = require_ticket(
+        body.ticket.as_ref(),
+        &headers,
+        OperationKind::BtrfsDeviceAdd,
+    )?;
+
+    let payload = PoolTaskPayload {
+        pool_id: record.id,
+        pool_name: record.name.clone(),
+        filesystem: record.filesystem.as_str().to_owned(),
+        fs_uuid: record.fs_uuid.clone(),
+        mount_path: record.mount_path.clone(),
+        devices: record.member_paths(),
+        device: Some(device_path.clone()),
+        authorization: TaskAuthorization {
+            op: OperationKind::BtrfsDeviceAdd,
+            target: target.clone(),
+            operation_digest: digest.clone(),
+        },
+    };
+    let task = Task::new(kind::BTRFS_DEVICE_ADD, json!(payload))
+        .with_target(target.clone())
+        .with_owner(UserId::new(auth.session.user.id));
+    enqueue_task(
+        &state,
+        &auth,
+        task,
+        ticket,
+        "storage.btrfs.device_add",
+        json!({
+            "pool_id": record.id.to_string(),
+            "name": record.name,
+            "device": device_path,
+            "mount_path": record.mount_path,
+            "granted_plan": plan,
+            "digest": digest,
+        }),
     )
     .await
 }

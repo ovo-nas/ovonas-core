@@ -168,6 +168,43 @@ impl StorageRepository {
         tx.commit().await.map_err(ApiError::from)
     }
 
+    /// 向现有池追加成员设备（Btrfs 在线扩容成功后调用）。
+    pub async fn add_member(&self, id: PoolId, member: &PoolMember) -> Result<(), ApiError> {
+        let mut tx = self.pool.begin().await.map_err(ApiError::from)?;
+        let now = Utc::now().to_rfc3339();
+        let insert = sqlx::query(
+            "INSERT INTO pool_members (pool_id, stable_id, stable_id_kind, role, added_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(id.to_string())
+        .bind(&member.stable_id)
+        .bind(&member.stable_id_kind)
+        .bind(&member.role)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await;
+        match insert {
+            Ok(_) => {}
+            Err(sqlx::Error::Database(database)) if database.is_unique_violation() => {
+                return Err(ApiError::conflict(
+                    "设备已是该存储池成员",
+                    member.stable_id.clone(),
+                ));
+            }
+            Err(error) => return Err(ApiError::from(error)),
+        }
+        let updated = sqlx::query("UPDATE pools SET updated_at = ?1 WHERE id = ?2")
+            .bind(&now)
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(ApiError::from)?;
+        if updated.rows_affected() == 0 {
+            return Err(pool_not_found(&id.to_string()));
+        }
+        tx.commit().await.map_err(ApiError::from)
+    }
+
     /// 按池 id 读取；不存在时返回 `storage.pool_not_found`。
     pub async fn get(&self, id: PoolId) -> Result<PoolRecord, ApiError> {
         let sql = format!("SELECT {POOL_COLUMNS} FROM pools WHERE id = ?1");
@@ -929,6 +966,9 @@ pub struct PoolTaskPayload {
     pub mount_path: String,
     #[serde(default)]
     pub devices: Vec<String>,
+    /// Btrfs 在线扩容时的新增设备稳定标识。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     pub authorization: TaskAuthorization,
 }
 
@@ -942,6 +982,7 @@ impl PoolTaskPayload {
             fs_uuid: record.fs_uuid.clone(),
             mount_path: record.mount_path.clone(),
             devices: record.member_paths(),
+            device: None,
             authorization,
         }
     }
@@ -993,6 +1034,7 @@ pub mod kind {
     pub const MOUNT: &str = "storage.mount";
     pub const UNMOUNT: &str = "storage.unmount";
     pub const SCRUB: &str = "storage.filesystem.check";
+    pub const BTRFS_DEVICE_ADD: &str = "storage.btrfs.device_add";
     pub const POOL_DESTROY: &str = "storage.pool.destroy";
     pub const DISK_WIPE: &str = "storage.disk.wipe";
     pub const DISK_PARTITION: &str = "storage.disk.partition";

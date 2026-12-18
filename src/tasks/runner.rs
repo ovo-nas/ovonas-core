@@ -14,10 +14,10 @@ use chrono::Utc;
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::ids::TaskId;
 use ovonas_common::rpc::{
-    FILE_CHUNK_MAX, Request, RpcRequest, RpcResult, StorageCreatePoolParams,
-    StorageDestroyPoolParams, StorageDeviceId, StorageImportPoolParams, StorageMountParams,
-    StorageOperationOutcome, StoragePartitionDiskParams, StorageScrubParams, StorageUnmountParams,
-    StorageWipeDeviceParams, TicketToken,
+    FILE_CHUNK_MAX, Request, RpcRequest, RpcResult, StorageBtrfsDeviceAddParams,
+    StorageCreatePoolParams, StorageDestroyPoolParams, StorageDeviceId, StorageImportPoolParams,
+    StorageMountParams, StorageOperationOutcome, StoragePartitionDiskParams, StorageScrubParams,
+    StorageUnmountParams, StorageWipeDeviceParams, TicketToken,
 };
 use ovonas_common::task::{Task, TaskProgress};
 use ovonas_rpc::{ClientError, HelperClient};
@@ -90,6 +90,10 @@ impl StorageTaskRunner {
             kind::MOUNT => self.pool_action(task, token, PoolAction::Mount).await,
             kind::UNMOUNT => self.pool_action(task, token, PoolAction::Unmount).await,
             kind::SCRUB => self.pool_action(task, token, PoolAction::Scrub).await,
+            kind::BTRFS_DEVICE_ADD => {
+                self.pool_action(task, token, PoolAction::BtrfsDeviceAdd)
+                    .await
+            }
             kind::POOL_DESTROY => self.pool_action(task, token, PoolAction::Destroy).await,
             kind::DISK_WIPE => self.wipe(task, token).await,
             kind::DISK_PARTITION => self.partition(task, token).await,
@@ -231,6 +235,32 @@ impl StorageTaskRunner {
                 fs_uuid: payload.fs_uuid.clone(),
                 mount_path: payload.mount_path.clone(),
             }),
+            PoolAction::BtrfsDeviceAdd => {
+                let device_raw = payload
+                    .device
+                    .clone()
+                    .ok_or_else(|| Problem::new(codes::VALIDATION, "Btrfs 扩容任务缺少目标设备"))?;
+                let device = StorageDeviceId::from_path(&device_raw).ok_or_else(|| {
+                    Problem::new(codes::VALIDATION, "扩容设备不是稳定标识")
+                        .with_detail(device_raw.clone())
+                })?;
+                let mut existing = Vec::with_capacity(payload.devices.len());
+                for raw in &payload.devices {
+                    existing.push(StorageDeviceId::from_path(raw).ok_or_else(|| {
+                        Problem::new(codes::VALIDATION, "池记录里的设备标识不是稳定标识")
+                            .with_detail(raw.clone())
+                    })?);
+                }
+                RpcRequest::StorageBtrfsDeviceAdd(StorageBtrfsDeviceAddParams {
+                    ticket,
+                    pool_id: payload.pool_id.to_string(),
+                    pool_name: payload.pool_name.clone(),
+                    fs_uuid: payload.fs_uuid.clone(),
+                    mount_path: payload.mount_path.clone(),
+                    device,
+                    existing_devices: existing,
+                })
+            }
             PoolAction::Destroy => RpcRequest::StorageDestroyPool(StorageDestroyPoolParams {
                 ticket,
                 pool_id: payload.pool_id.to_string(),
@@ -251,11 +281,27 @@ impl StorageTaskRunner {
                     Problem::new(codes::INTERNAL, "销毁完成但删除存储池记录失败")
                         .with_detail(error.to_string())
                 })?;
+        } else if matches!(action, PoolAction::BtrfsDeviceAdd) {
+            let device_raw = payload
+                .device
+                .clone()
+                .ok_or_else(|| Problem::new(codes::VALIDATION, "Btrfs 扩容任务缺少目标设备"))?;
+            let device = StorageDeviceId::from_path(&device_raw).ok_or_else(|| {
+                Problem::new(codes::VALIDATION, "扩容设备不是稳定标识").with_detail(device_raw)
+            })?;
+            self.storage
+                .add_member(payload.pool_id, &PoolMember::new(&device))
+                .await
+                .map_err(|error| {
+                    Problem::new(codes::INTERNAL, "扩容完成但写入成员记录失败")
+                        .with_detail(error.to_string())
+                })?;
         } else {
             let status = match action {
                 PoolAction::Mount => Some(PoolStatus::Online),
                 PoolAction::Unmount => Some(PoolStatus::Unmounted),
                 PoolAction::Scrub => None,
+                PoolAction::BtrfsDeviceAdd => None,
                 PoolAction::Destroy => None,
             };
             if let Some(status) = status {
@@ -272,6 +318,7 @@ impl StorageTaskRunner {
         Ok(Some(json!({
             "pool_id": payload.pool_id.to_string(),
             "operation": outcome.operation,
+            "device": payload.device,
             "plan_digest": outcome.plan_digest,
             "steps": outcome.steps.len(),
         })))
@@ -639,6 +686,7 @@ enum PoolAction {
     Mount,
     Unmount,
     Scrub,
+    BtrfsDeviceAdd,
     Destroy,
 }
 
@@ -672,6 +720,7 @@ const SUPPORTED_KINDS: &[&str] = &[
     kind::MOUNT,
     kind::UNMOUNT,
     kind::SCRUB,
+    kind::BTRFS_DEVICE_ADD,
     kind::POOL_DESTROY,
     kind::DISK_WIPE,
     kind::DISK_PARTITION,

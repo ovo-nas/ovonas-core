@@ -7,7 +7,7 @@ ovoNAS Core：非特权 API 服务、会话与 RBAC、任务调度、文件与�
 - `api/`：`/api/v1` handlers、DTO、OpenAPI；覆盖认证、设置引导、系统信息/指标/依赖、用户/组、存储池/设备/告警、文件/回收站、共享、任务、审计、应用/运行时。
 - `session/`：Argon2id 登录、限流、会话 Cookie/CSRF、首次管理员引导。
 - `tasks/`：SQLite 持久化任务队列（并发 worker、目标互斥）；`StorageTaskRunner` 执行存储计划与后台文件复制/移动（跨池）；重启恢复 interrupted。
-- `storage/`：池记录仓储、计划编排、创建/导入/挂载/卸载/Scrub/销毁/擦除任务。
+- `storage/`：池记录仓储、计划编排、创建/导入/挂载/卸载/Scrub/在线扩容/销毁/擦除任务。
 - `storage_monitor/`：每 5 秒探测设备，成员盘丢失自动卸载并写主页告警；盘恢复后解除告警/状态。
 - `file_access.rs`：经 Helper 的分块文件读写/回收站/重命名/清理封装；Core 不直接碰用户数据。
 - `shares.rs`、`smb.rs`、`nfs.rs`、`webdav.rs`、`ftp.rs`：共享配置、内置 WebDAV/FTP(S) 服务与协议 ACL。
