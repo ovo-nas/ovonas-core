@@ -29,6 +29,7 @@ use ovonas_common::rpc::{
     file_trash_empty_target, file_trash_purge_digest, file_trash_purge_target,
 };
 use ovonas_common::task::Task;
+use ovonas_storage::pool::PoolStatus;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -76,6 +77,18 @@ fn parse_pool(raw: &str) -> Result<PoolId, ApiError> {
 
 async fn load_pool(state: &AppState, raw: &str) -> Result<crate::storage::PoolRecord, ApiError> {
     state.storage.get(parse_pool(raw)?).await
+}
+
+/// 文件相关操作要求存储池处于已挂载状态；未挂载时给出明确提示，
+/// 避免 Helper 以泛化的路径错误拒绝。
+fn ensure_pool_mounted(pool: &crate::storage::PoolRecord) -> Result<(), ApiError> {
+    if matches!(pool.status, PoolStatus::Unmounted | PoolStatus::Missing) {
+        return Err(ApiError::conflict(
+            "存储池未挂载",
+            "请先到「设置 → 存储」挂载该存储池后再访问文件",
+        ));
+    }
+    Ok(())
 }
 
 /// 读取当前会话用户在宿主机上的身份映射与附加组。
@@ -192,6 +205,7 @@ pub async fn list_files(
 ) -> Result<Json<FileListResult>, ApiError> {
     auth.require(Permission::FileRead)?;
     let pool = load_pool(&state, &pool_id).await?;
+    ensure_pool_mounted(&pool)?;
     let identity = load_identity(&state, &auth).await?;
     let path = normalize_path(&query.path)?;
 
@@ -222,6 +236,7 @@ pub async fn create_directory(
 ) -> Result<Json<FileEntry>, ApiError> {
     auth.require(Permission::FileWrite)?;
     let pool = load_pool(&state, &pool_id).await?;
+    ensure_pool_mounted(&pool)?;
     let identity = load_identity(&state, &auth).await?;
 
     let (parent, name) = match request.name {
@@ -270,6 +285,7 @@ pub async fn delete_file(
 ) -> Result<Json<FileDeleteResult>, ApiError> {
     auth.require(Permission::FileWrite)?;
     let pool = load_pool(&state, &pool_id).await?;
+    ensure_pool_mounted(&pool)?;
     let identity = load_identity(&state, &auth).await?;
     let path = require_path(&query)?;
 
@@ -332,6 +348,7 @@ pub async fn purge_file(
 ) -> Result<StatusCode, ApiError> {
     auth.require(Permission::FileWrite)?;
     let pool = load_pool(&state, &pool_id).await?;
+    ensure_pool_mounted(&pool)?;
     let identity = load_identity(&state, &auth).await?;
     let path = require_path(&query)?;
     let token = ticket_header(&headers)?;
@@ -409,6 +426,7 @@ pub async fn purge_files_batch(
             return Err(ApiError::validation("永久删除需要文件路径", "path"));
         }
         let pool = load_pool(&state, &item.pool_id).await?;
+        ensure_pool_mounted(&pool)?;
         let pool_id = pool.id.to_string();
         mount_paths.insert(pool_id.clone(), pool.mount_path);
         pairs.push((pool_id, path));
@@ -474,6 +492,7 @@ pub async fn list_trash(
 ) -> Result<Json<FileTrashListResult>, ApiError> {
     auth.require(Permission::FileWrite)?;
     let pool = load_pool(&state, &pool_id).await?;
+    ensure_pool_mounted(&pool)?;
     let identity = load_identity(&state, &auth).await?;
     let result = call_file(
         &state,
@@ -504,6 +523,7 @@ pub async fn restore_trash(
 ) -> Result<Json<FileEntry>, ApiError> {
     auth.require(Permission::FileWrite)?;
     let pool = load_pool(&state, &pool_id).await?;
+    ensure_pool_mounted(&pool)?;
     let identity = load_identity(&state, &auth).await?;
     let result = call_file(
         &state,
@@ -550,6 +570,7 @@ pub async fn purge_trash(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     auth.require(Permission::FileWrite)?;
     let pool = load_pool(&state, &pool_id).await?;
+    ensure_pool_mounted(&pool)?;
     let identity = load_identity(&state, &auth).await?;
     let token = ticket_header(&headers)?;
 
@@ -646,6 +667,7 @@ pub async fn upload_file(
 ) -> Result<Json<FileEntry>, ApiError> {
     auth.require(Permission::FileWrite)?;
     let pool = load_pool(&state, &pool_id).await?;
+    ensure_pool_mounted(&pool)?;
     let identity = load_identity(&state, &auth).await?;
     let path = require_path(&query)?;
 
@@ -775,6 +797,7 @@ pub async fn rename_file(
 ) -> Result<Json<FileEntry>, ApiError> {
     auth.require(Permission::FileWrite)?;
     let pool = load_pool(&state, &pool_id).await?;
+    ensure_pool_mounted(&pool)?;
     let identity = load_identity(&state, &auth).await?;
     let from = normalize_path(&request.from)?;
     let to = normalize_path(&request.to)?;
@@ -826,6 +849,7 @@ pub async fn download_file(
 ) -> Result<Response, ApiError> {
     auth.require(Permission::FileRead)?;
     let pool = load_pool(&state, &pool_id).await?;
+    ensure_pool_mounted(&pool)?;
     let identity = load_identity(&state, &auth).await?;
     let path = require_path(&query)?;
 
@@ -972,6 +996,7 @@ pub async fn create_file_task(
 ) -> Result<(StatusCode, Json<TaskAccepted>), ApiError> {
     auth.require(Permission::FileWrite)?;
     let pool = load_pool(&state, &pool_id).await?;
+    ensure_pool_mounted(&pool)?;
     let _ = load_identity(&state, &auth).await?;
     let operation = request.operation.trim().to_ascii_lowercase();
     let move_source = match operation.as_str() {
@@ -1004,7 +1029,11 @@ pub async fn create_file_task(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        Some(raw) if raw != source_pool_id => load_pool(&state, raw).await?.id.to_string(),
+        Some(raw) if raw != source_pool_id => {
+            let destination = load_pool(&state, raw).await?;
+            ensure_pool_mounted(&destination)?;
+            destination.id.to_string()
+        }
         _ => source_pool_id.clone(),
     };
     let payload = FileTaskPayload {
