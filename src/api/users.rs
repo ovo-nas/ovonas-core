@@ -265,9 +265,15 @@ pub async fn update_user(
     let id = parse_user_id(&id)?;
     let raw_ticket = raw_ticket(&headers);
     let current = users::get(&state.db, id).await?;
-    let identity_changed = payload
-        .host_uid
-        .is_some_and(|value| Some(value) != current.host_uid)
+    let username = payload
+        .username
+        .map(|value| value.trim().to_owned())
+        .filter(|value| value != &current.username);
+    let username_changed = username.is_some();
+    let identity_changed = username_changed
+        || payload
+            .host_uid
+            .is_some_and(|value| Some(value) != current.host_uid)
         || payload
             .host_gid
             .is_some_and(|value| Some(value) != current.host_gid);
@@ -276,7 +282,7 @@ pub async fn update_user(
             StatusCode::FORBIDDEN,
             Problem::new(
                 codes::REAUTH_REQUIRED,
-                "修改宿主机 UID/GID 需要重新认证票据（op=user.update）",
+                "修改用户名或宿主机 UID/GID 需要重新认证票据（op=user.update）",
             ),
         ));
     }
@@ -284,8 +290,11 @@ pub async fn update_user(
     let smb_password = payload.password.clone();
     let password_changed = payload.password.is_some();
     let role_changed = payload.role.is_some();
-    let disabled_changed = payload.disabled == Some(true);
+    let disabled_changed = payload
+        .disabled
+        .is_some_and(|value| value != current.disabled);
     let patch = UserPatch {
+        username,
         display_name: payload.display_name,
         role,
         host_uid: payload.host_uid,
@@ -310,10 +319,18 @@ pub async fn update_user(
     if let Err(error) = identity_sync::sync_user_with_ticket(&state, &updated, ticket).await {
         identity_sync::warn_sync(&updated, &error);
         if identity_changed {
+            match users::restore(&state.db, &current).await {
+                Ok(()) => tracing::warn!(user_id = current.id, "身份映射同步失败，已回滚用户更新"),
+                Err(rollback_error) => tracing::error!(
+                    user_id = current.id,
+                    %rollback_error,
+                    "身份映射同步失败且回滚用户更新失败"
+                ),
+            }
             return Err(error);
         }
     }
-    if password_changed || role_changed || disabled_changed {
+    if password_changed || role_changed || disabled_changed || username_changed {
         let revoked = state.sessions.revoke_user(updated.id).await;
         tracing::info!(
             user_id = updated.id,

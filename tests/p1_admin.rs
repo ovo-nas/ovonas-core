@@ -84,6 +84,32 @@ async fn administrator_can_create_read_update_users() {
     assert_eq!(updated.body["display_name"], "Alice A.");
     assert_eq!(updated.body["role"], "operator");
 
+    // 用户名修改属于身份映射变更，未重新认证会被拒绝。
+    let rename_without_ticket = app
+        .patch_json(
+            &format!("/api/v1/users/{id}"),
+            json!({ "username": "alice-renamed" }),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+    assert_eq!(rename_without_ticket.status, StatusCode::FORBIDDEN);
+    assert_eq!(rename_without_ticket.code(), codes::REAUTH_REQUIRED);
+
+    // 保留用户名校验与唯一性（仓储层直接验证）。
+    let duplicate = ovonas_core::users::update(
+        &app.state.db,
+        id,
+        ovonas_core::users::UserPatch {
+            username: Some("admin".to_owned()),
+            ..Default::default()
+        },
+        &app.state.config.auth.argon2,
+    )
+    .await
+    .expect_err("重名必须拒绝");
+    assert_eq!(duplicate.problem().code, codes::USERNAME_TAKEN);
+
     // 用户名唯一。
     let duplicate = app
         .post_json(

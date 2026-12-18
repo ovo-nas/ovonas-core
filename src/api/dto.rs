@@ -383,6 +383,9 @@ pub struct CreateUserRequest {
 /// 更新用户请求；字段缺省表示不修改。
 #[derive(Debug, Default, Deserialize, ToSchema)]
 pub struct UpdateUserRequest {
+    /// 新用户名（登录名）；修改需要重新认证票据。
+    #[serde(default)]
+    pub username: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]
@@ -393,7 +396,7 @@ pub struct UpdateUserRequest {
     pub host_gid: Option<u32>,
     #[serde(default)]
     pub disabled: Option<bool>,
-    /// 新密码；设置后立即生效，旧会话不会被自动吊销。
+    /// 新密码；设置后立即生效并吊销该用户现有会话。
     #[serde(default)]
     #[schema(value_type = Option<String>, format = Password)]
     pub password: Option<SecretString>,

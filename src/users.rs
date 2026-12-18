@@ -64,6 +64,7 @@ pub struct NewUser {
 /// 部分更新；`None` 表示不修改。`display_name: Some("")` 表示清空。
 #[derive(Debug, Default)]
 pub struct UserPatch {
+    pub username: Option<String>,
     pub display_name: Option<String>,
     pub role: Option<Role>,
     pub host_uid: Option<u32>,
@@ -331,6 +332,17 @@ pub async fn update(
 ) -> Result<UserRecord, ApiError> {
     let current = get(pool, id).await?;
 
+    if let Some(username) = &patch.username {
+        validate_username(username)?;
+        if username != &current.username
+            && find_by_username(pool, username)
+                .await
+                .map_err(ApiError::from)?
+                .is_some()
+        {
+            return Err(username_taken(username));
+        }
+    }
     if let Some(role) = patch.role {
         if current.role == Role::Administrator && role != Role::Administrator {
             ensure_another_admin(pool, id).await?;
@@ -364,6 +376,14 @@ pub async fn update(
     let mut tx = pool.begin().await.map_err(ApiError::from)?;
     let now = Utc::now().to_rfc3339();
 
+    if let Some(username) = patch.username {
+        sqlx::query("UPDATE users SET username = ?1 WHERE id = ?2")
+            .bind(username)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(ApiError::from)?;
+    }
     if let Some(display) = patch.display_name {
         let value = (!display.trim().is_empty()).then(|| display.trim().to_owned());
         sqlx::query("UPDATE users SET display_name = ?1 WHERE id = ?2")
@@ -422,6 +442,27 @@ pub async fn update(
 
     tx.commit().await.map_err(ApiError::from)?;
     get(pool, id).await
+}
+
+/// 将用户记录恢复为之前的完整快照（用于身份映射同步失败时回滚更新）。
+pub async fn restore(pool: &SqlitePool, original: &UserRecord) -> Result<(), ApiError> {
+    sqlx::query(
+        "UPDATE users SET username = ?1, display_name = ?2, role = ?3, host_uid = ?4, \
+         host_gid = ?5, password_hash = ?6, disabled = ?7, updated_at = ?8 WHERE id = ?9",
+    )
+    .bind(&original.username)
+    .bind(&original.display_name)
+    .bind(original.role.as_str())
+    .bind(original.host_uid.map(i64::from))
+    .bind(original.host_gid.map(i64::from))
+    .bind(&original.password_hash)
+    .bind(i64::from(original.disabled))
+    .bind(original.updated_at.to_rfc3339())
+    .bind(original.id)
+    .execute(pool)
+    .await
+    .map_err(ApiError::from)?;
+    Ok(())
 }
 
 /// 删除用户；最后一个启用的管理员不可删除。
