@@ -582,6 +582,12 @@ async fn setup_bootstrap_only_when_no_users_exist() {
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.raw_body);
     assert_eq!(created.body["user"]["username"], "admin");
     assert_eq!(created.body["user"]["role"], "administrator");
+    let (super_flag,): (i64,) =
+        sqlx::query_as("SELECT is_super_admin FROM users WHERE username = 'admin'")
+            .fetch_one(&app.state.db)
+            .await
+            .expect("查询超级管理员标记");
+    assert_eq!(super_flag, 1, "首次安装创建的管理员必须是超级管理员");
     assert!(created.set_cookie().is_some(), "首次创建应直接建立会话");
     assert!(!created.raw_body.contains("setup-password"));
 
@@ -610,4 +616,60 @@ async fn setup_bootstrap_only_when_no_users_exist() {
         )
         .await;
     assert_eq!(login.status, StatusCode::OK, "{}", login.raw_body);
+}
+
+#[tokio::test]
+async fn super_admin_cannot_be_deleted_disabled_or_demoted() {
+    let app = TestApp::new().await;
+    let admin = admin_id(&app).await;
+    sqlx::query("UPDATE users SET is_super_admin = 1 WHERE id = ?1")
+        .bind(admin)
+        .execute(&app.state.db)
+        .await
+        .expect("标记超级管理员");
+
+    let demote = ovonas_core::users::update(
+        &app.state.db,
+        admin,
+        ovonas_core::users::UserPatch {
+            role: Some(ovonas_common::auth::Role::Operator),
+            ..Default::default()
+        },
+        &app.state.config.auth.argon2,
+    )
+    .await
+    .expect_err("超级管理员不可降级");
+    assert_eq!(demote.problem().code, codes::USER_SUPER_ADMIN_PROTECTED);
+
+    let disable = ovonas_core::users::update(
+        &app.state.db,
+        admin,
+        ovonas_core::users::UserPatch {
+            disabled: Some(true),
+            ..Default::default()
+        },
+        &app.state.config.auth.argon2,
+    )
+    .await
+    .expect_err("超级管理员不可禁用");
+    assert_eq!(disable.problem().code, codes::USER_SUPER_ADMIN_PROTECTED);
+
+    let delete = ovonas_core::users::delete(&app.state.db, admin)
+        .await
+        .expect_err("超级管理员不可删除");
+    assert_eq!(delete.problem().code, codes::USER_SUPER_ADMIN_PROTECTED);
+
+    let updated = ovonas_core::users::update(
+        &app.state.db,
+        admin,
+        ovonas_core::users::UserPatch {
+            display_name: Some("Root Admin".to_owned()),
+            ..Default::default()
+        },
+        &app.state.config.auth.argon2,
+    )
+    .await
+    .expect("超级管理员可修改昵称");
+    assert_eq!(updated.display_name.as_deref(), Some("Root Admin"));
+    assert!(updated.is_super_admin);
 }

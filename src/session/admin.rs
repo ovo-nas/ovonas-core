@@ -169,5 +169,14 @@ pub async fn bootstrap_from_env(
         argon2,
     )
     .await?;
+    // 调试/首次环境变量引导创建的管理员同样作为受保护的超级管理员。
+    sqlx::query(
+        "UPDATE users SET is_super_admin = 1 \
+         WHERE username = ?1 AND NOT EXISTS (SELECT 1 FROM users WHERE is_super_admin = 1)",
+    )
+    .bind(&username)
+    .execute(pool)
+    .await
+    .map_err(ApiError::from)?;
     Ok(Some(username))
 }

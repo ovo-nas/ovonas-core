@@ -314,6 +314,8 @@ pub struct ManagedUserView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_gid: Option<u32>,
     pub disabled: bool,
+    /// 首次安装创建的受保护超级管理员：不可禁用、删除或降级。
+    pub is_super_admin: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// 删除该用户所需的票据参数；只在单用户详情里返回。
@@ -342,6 +344,7 @@ impl ManagedUserView {
             host_uid: value.host_uid,
             host_gid: value.host_gid,
             disabled: value.disabled,
+            is_super_admin: value.is_super_admin,
             created_at: value.created_at,
             updated_at: value.updated_at,
             deletion_hint: with_hint.then(|| DeletionHint {

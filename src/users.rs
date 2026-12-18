@@ -32,7 +32,7 @@ const DISPLAY_NAME_MAX: usize = 64;
 /// 组名最大长度。
 const GROUP_NAME_MAX: usize = 32;
 
-const COLUMNS: &str = "id, username, display_name, role, host_uid, host_gid, password_hash, disabled, created_at, updated_at";
+const COLUMNS: &str = "id, username, display_name, role, host_uid, host_gid, password_hash, disabled, is_super_admin, created_at, updated_at";
 
 /// 数据库中的用户记录。`password_hash` 只在本模块内使用，绝不出现在 API 视图里。
 #[derive(Debug, Clone)]
@@ -45,6 +45,7 @@ pub struct UserRecord {
     pub host_gid: Option<u32>,
     pub password_hash: String,
     pub disabled: bool,
+    pub is_super_admin: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -59,6 +60,8 @@ pub struct NewUser {
     pub host_gid: Option<u32>,
     pub password: SecretString,
     pub disabled: bool,
+    /// 仅首次安装（setup/admin）创建的首个管理员为 true。
+    pub is_super_admin: bool,
 }
 
 /// 部分更新；`None` 表示不修改。`display_name: Some("")` 表示清空。
@@ -263,8 +266,8 @@ pub async fn create(
     let now = Utc::now().to_rfc3339();
     let result = sqlx::query(
         "INSERT INTO users \
-         (username, display_name, role, host_uid, host_gid, password_hash, disabled, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8) RETURNING id",
+         (username, display_name, role, host_uid, host_gid, password_hash, disabled, is_super_admin, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9) RETURNING id",
     )
     .bind(&new.username)
     .bind(new.display_name.as_deref().filter(|value| !value.trim().is_empty()))
@@ -273,6 +276,7 @@ pub async fn create(
     .bind(i64::from(host_gid))
     .bind(password_hash)
     .bind(i64::from(new.disabled))
+    .bind(i64::from(new.is_super_admin))
     .bind(now)
     .fetch_one(pool)
     .await;
@@ -332,6 +336,14 @@ pub async fn update(
 ) -> Result<UserRecord, ApiError> {
     let current = get(pool, id).await?;
 
+    if current.is_super_admin {
+        if patch.role.is_some_and(|role| role != Role::Administrator) {
+            return Err(super_admin_protected("降级为其他角色"));
+        }
+        if patch.disabled == Some(true) {
+            return Err(super_admin_protected("禁用"));
+        }
+    }
     if let Some(username) = &patch.username {
         validate_username(username)?;
         if username != &current.username
@@ -468,6 +480,9 @@ pub async fn restore(pool: &SqlitePool, original: &UserRecord) -> Result<(), Api
 /// 删除用户；最后一个启用的管理员不可删除。
 pub async fn delete(pool: &SqlitePool, id: i64) -> Result<UserRecord, ApiError> {
     let user = get(pool, id).await?;
+    if user.is_super_admin {
+        return Err(super_admin_protected("删除"));
+    }
     if user.role == Role::Administrator && !user.disabled {
         ensure_another_admin(pool, id).await?;
     }
@@ -477,6 +492,17 @@ pub async fn delete(pool: &SqlitePool, id: i64) -> Result<UserRecord, ApiError> 
         .await
         .map_err(ApiError::from)?;
     Ok(user)
+}
+
+fn super_admin_protected(action: &str) -> ApiError {
+    ApiError::new(
+        axum::http::StatusCode::CONFLICT,
+        ovonas_common::error::Problem::new(
+            codes::USER_SUPER_ADMIN_PROTECTED,
+            "超级管理员受保护，不可删除、禁用或降级",
+        )
+        .with_detail(format!("尝试{action}首个超级管理员")),
+    )
 }
 
 /// 至少保留一个"其他"启用的管理员。
@@ -711,6 +737,7 @@ fn decode_user(row: &SqliteRow) -> Result<UserRecord, sqlx::Error> {
             .and_then(|value| u32::try_from(value).ok()),
         password_hash: row.try_get("password_hash")?,
         disabled: row.try_get::<i64, _>("disabled")? != 0,
+        is_super_admin: row.try_get::<i64, _>("is_super_admin")? != 0,
         created_at: crate::audit::parse_rfc3339(&row.try_get::<String, _>("created_at")?)?,
         updated_at: crate::audit::parse_rfc3339(&row.try_get::<String, _>("updated_at")?)?,
     })

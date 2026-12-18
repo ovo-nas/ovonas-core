@@ -79,6 +79,7 @@ pub async fn create_admin(
         host_gid: Some(payload.host_gid.unwrap_or(1000)),
         password: payload.password,
         disabled: false,
+        is_super_admin: true,
     };
     let created = users::create(&state.db, new_user, &state.config.auth.argon2).await?;
     if let Err(error) = crate::identity_sync::sync_user(&state, &created).await {

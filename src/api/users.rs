@@ -158,6 +158,7 @@ pub async fn create_user(
         host_gid: payload.host_gid,
         password: payload.password,
         disabled: payload.disabled.unwrap_or(false),
+        is_super_admin: false,
     };
 
     let created = users::create(&state.db, new, &state.config.auth.argon2).await?;
