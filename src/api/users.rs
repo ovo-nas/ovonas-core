@@ -20,7 +20,7 @@ use serde::Deserialize;
 
 use crate::api::auth::AuthUser;
 use crate::api::dto::{
-    CreateUserRequest, DeleteUserRequest, ManagedUserView, UpdateUserRequest, UserList,
+    CreateUserRequest, DeleteUserRequest, HostIdsView, ManagedUserView, UpdateUserRequest, UserList,
 };
 use crate::app::AppState;
 use crate::error::ApiError;
@@ -114,6 +114,39 @@ pub async fn list_users(
             .map(|record| ManagedUserView::from_record(record, false))
             .collect(),
     }))
+}
+
+/// `GET /api/v1/users/next-host-ids`：自动分配下一个可用的宿主机 Linux UID/GID。
+pub async fn next_host_ids(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<HostIdsView>, ApiError> {
+    require_allow(&auth, Permission::UserManage)?;
+    let mut start = 10_000u32;
+    for _ in 0..256 {
+        let (uid, gid) = identity_sync::next_linux_ids(&state, start).await?;
+        let used: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE host_uid = ?1 OR host_gid = ?2")
+                .bind(i64::from(uid))
+                .bind(i64::from(gid))
+                .fetch_one(&state.db)
+                .await
+                .map_err(ApiError::from)?;
+        if used == 0 {
+            return Ok(Json(HostIdsView {
+                host_uid: uid,
+                host_gid: gid,
+            }));
+        }
+        if uid >= 60_000 {
+            break;
+        }
+        start = uid + 1;
+    }
+    Err(ApiError::conflict(
+        "没有可用的宿主机 UID/GID",
+        "10000..=60000 范围内未找到空闲组合",
+    ))
 }
 
 /// `POST /api/v1/users`

@@ -19,8 +19,8 @@ use ovonas_common::auth::Role;
 use ovonas_common::config::Config;
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{
-    IdentityOperationResult, LinuxUserResult, Request as RpcRequestEnvelope, RpcRequest, RpcResult,
-    UserAuthResult, UserPasswordResult,
+    IdentityOperationResult, LinuxUserIdsResult, LinuxUserResult, Request as RpcRequestEnvelope,
+    RpcRequest, RpcResult, UserAuthResult, UserPasswordResult,
 };
 use ovonas_core::clock::ManualClock;
 use ovonas_core::{AppState, db, router, session};
@@ -164,6 +164,13 @@ impl MockHelper {
                                 RpcResult::Identity(IdentityOperationResult::Removed),
                             )
                         }
+                        RpcRequest::LinuxUserNextIds(params) => ovonas_common::rpc::Response::ok(
+                            id,
+                            RpcResult::LinuxUserIds(LinuxUserIdsResult {
+                                uid: params.start,
+                                gid: params.start,
+                            }),
+                        ),
                         RpcRequest::LinuxUserEnsure(params) => ovonas_common::rpc::Response::ok(
                             id,
                             RpcResult::LinuxUser(LinuxUserResult {

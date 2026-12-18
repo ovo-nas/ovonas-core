@@ -52,6 +52,7 @@ pub fn router() -> Router<AppState> {
         .route("/network", get(system::network))
         .route("/services", get(system::services))
         .route("/dependencies", get(system::dependencies))
+        .route("/users/next-host-ids", get(users::next_host_ids))
         .route("/users", get(users::list_users).post(users::create_user))
         .route(
             "/users/{id}",
@@ -169,6 +170,7 @@ pub(crate) fn rpc_result_kind(result: &ovonas_common::rpc::RpcResult) -> &'stati
         RpcResult::UserAuthenticated(_) => "user_authenticated",
         RpcResult::UserPasswordChanged(_) => "user_password_changed",
         RpcResult::LinuxUser(_) => "linux_user",
+        RpcResult::LinuxUserIds(_) => "linux_user_ids",
         RpcResult::Smb(_) => "smb",
         RpcResult::SmbPassword(_) => "smb_password",
         RpcResult::Config(_) => "config",

@@ -364,6 +364,13 @@ pub struct UserList {
     pub items: Vec<ManagedUserView>,
 }
 
+/// 自动分配的宿主机 Linux UID/GID 建议。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HostIdsView {
+    pub host_uid: u32,
+    pub host_gid: u32,
+}
+
 /// 创建用户请求。
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateUserRequest {

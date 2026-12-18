@@ -13,8 +13,9 @@
 use ovonas_common::error::Problem;
 use ovonas_common::rpc::{
     IdentityEntry, IdentityOperationResult, IdentityPutParams, IdentityRemoveParams,
-    LinuxUserDeleteParams, LinuxUserEnsureParams, LinuxUserResult, LinuxUserSyncParams, Request,
-    RpcRequest, RpcResult, TicketUse, UserPasswordResult, UserSetPasswordParams,
+    LinuxUserDeleteParams, LinuxUserEnsureParams, LinuxUserIdsResult, LinuxUserNextIdsParams,
+    LinuxUserResult, LinuxUserSyncParams, Request, RpcRequest, RpcResult, TicketUse,
+    UserPasswordResult, UserSetPasswordParams,
 };
 use ovonas_common::secret::SecretString;
 
@@ -101,6 +102,24 @@ async fn call_linux_user(
         Ok(RpcResult::LinuxUser(result)) => Ok(result),
         Ok(other) => Err(ApiError::internal(format!(
             "Helper 返回了非 Linux 用户同步结果：{other:?}"
+        ))),
+        Err(ovonas_rpc::ClientError::Denied(problem)) => Err(ApiError::from_problem(problem)),
+        Err(error) => Err(ApiError::unavailable(error.to_string())),
+    }
+}
+
+/// 查询宿主机从 `start` 起下一个同时空闲的 Linux UID/GID。
+pub async fn next_linux_ids(state: &AppState, start: u32) -> Result<(u32, u32), ApiError> {
+    match state
+        .helper
+        .call(&Request::new(RpcRequest::LinuxUserNextIds(
+            LinuxUserNextIdsParams { start },
+        )))
+        .await
+    {
+        Ok(RpcResult::LinuxUserIds(LinuxUserIdsResult { uid, gid })) => Ok((uid, gid)),
+        Ok(other) => Err(ApiError::internal(format!(
+            "Helper 返回了非 UID/GID 查询结果：{other:?}"
         ))),
         Err(ovonas_rpc::ClientError::Denied(problem)) => Err(ApiError::from_problem(problem)),
         Err(error) => Err(ApiError::unavailable(error.to_string())),
