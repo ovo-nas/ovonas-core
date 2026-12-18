@@ -85,6 +85,9 @@ pub async fn create_admin(
     if let Err(error) = crate::identity_sync::sync_user(&state, &created).await {
         crate::identity_sync::warn_sync(&created, &error);
     }
+    if let Err(error) = crate::identity_sync::sync_credential(&state, &created).await {
+        crate::identity_sync::warn_credential(&created, &error);
+    }
     if state.config.shares.smb_enabled
         && let Err(error) = crate::smb::set_password(&state, created.id, smb_password).await
     {

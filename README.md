@@ -13,7 +13,7 @@ ovoNAS Core：非特权 API 服务、会话与 RBAC、任务调度、文件与�
 - `shares.rs`、`smb.rs`、`nfs.rs`、`webdav.rs`、`ftp.rs`：共享配置、内置 WebDAV/FTP(S) 服务与协议 ACL。
 - `audit.rs`：SQLite + JSONL 双写、过滤/分页/计数/清空。
 - `settings.rs`：白名单设置校验与 Helper 落盘。
-- `identity_sync.rs`：启动时用户映射对账。
+- `identity_sync.rs`：启动时用户映射对账，并同步用户 Argon2 凭据哈希到 Helper。
 - `users.rs`：用户/组 CRUD、用户名与宿主 UID/GID 映射；首个管理员为受保护超级管理员（不可禁用、删除或降级）。
 - `storage_monitor.rs`：启动自动挂载上次在线且成员齐全的存储池；周期检测离线成员自动卸载与挂载状态校正。
 - `catalog.rs`：本地 Compose Catalog 与结构化 YAML 风险扫描；部署接口当前未启用。

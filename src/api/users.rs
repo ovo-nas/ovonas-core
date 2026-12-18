@@ -177,6 +177,9 @@ pub async fn create_user(
     if let Err(error) = identity_sync::sync_user_with_ticket(&state, &created, ticket).await {
         identity_sync::warn_sync(&created, &error);
     }
+    if let Err(error) = identity_sync::sync_credential(&state, &created).await {
+        identity_sync::warn_credential(&created, &error);
+    }
     if state.config.shares.smb_enabled
         && let Err(error) = crate::smb::set_password(&state, created.id, smb_password).await
     {
@@ -330,6 +333,9 @@ pub async fn update_user(
             }
             return Err(error);
         }
+    }
+    if let Err(error) = identity_sync::sync_credential(&state, &updated).await {
+        identity_sync::warn_credential(&updated, &error);
     }
     if password_changed || role_changed || disabled_changed || username_changed {
         let revoked = state.sessions.revoke_user(updated.id).await;
