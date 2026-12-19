@@ -140,11 +140,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 7. 监听并存服务。
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;
-    tracing::info!(addr = %listener.local_addr()?, "开始监听");
-
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    if config.server.tls.enabled {
+        let acceptor =
+            ovonas_core::tls::build_acceptor(&config.server.tls).map_err(std::io::Error::other)?;
+        tracing::info!(addr = %listener.local_addr()?, tls = true, "开始监听（HTTPS）");
+        let listener = ovonas_core::tls::TlsListener::new(listener, acceptor);
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
+    } else {
+        tracing::info!(addr = %listener.local_addr()?, tls = false, "开始监听");
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
+    }
 
     tracing::info!("ovonas-core 已退出");
     Ok(())

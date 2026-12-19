@@ -126,7 +126,7 @@ pub struct ClearAuditRequest {
     pub operation_digest: Option<String>,
 }
 
-/// `POST /api/v1/audit/clear`：清空审计表与 JSONL 日志（需票据）。
+/// `POST /api/v1/audit/clear`：清空可查询审计表（需票据；JSONL 追加日志保留）。
 pub async fn clear_events(
     auth: AuthUser,
     State(state): State<AppState>,

@@ -146,26 +146,13 @@ impl AuditLog {
         .await
     }
 
-    /// 清空 SQLite 审计表并截断 JSONL 审计文件（清空动作本身由调用方重新记录）。
+    /// 清空可查询的 SQLite 审计表；JSONL 追加日志保持只追加，不截断/删除
+    /// （由独立 append-only 文件日志承担防篡改留痕；清空动作本身仍写审计）。
     pub async fn clear(&self) -> Result<u64, sqlx::Error> {
         let affected = sqlx::query("DELETE FROM audit_events")
             .execute(&self.pool)
             .await?
             .rows_affected();
-        if let (Some(file), Some(path)) = (&self.file, &self.file_path) {
-            let mut guard = match file.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            *guard = None;
-            if let Ok(handle) = std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(path)
-            {
-                let _ = handle.sync_all();
-            }
-        }
         Ok(affected)
     }
 

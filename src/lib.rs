@@ -33,6 +33,7 @@ pub mod smb;
 pub mod storage;
 pub mod storage_monitor;
 pub mod tasks;
+pub mod tls;
 pub mod users;
 pub mod webdav;
 
