@@ -565,6 +565,22 @@ async fn setup_bootstrap_only_when_no_users_exist() {
     assert_eq!(status.status, StatusCode::OK);
     assert_eq!(status.body["needs_setup"], true);
 
+    let no_token = app
+        .post_json(
+            "/api/v1/setup/admin",
+            json!({ "username": "admin", "password": "setup-password" }),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(
+        no_token.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        no_token.raw_body
+    );
+    assert_eq!(no_token.code(), codes::SETUP_TOKEN_INVALID);
+
     let created = app
         .post_json(
             "/api/v1/setup/admin",
@@ -573,6 +589,7 @@ async fn setup_bootstrap_only_when_no_users_exist() {
                 "password": "setup-password",
                 "host_uid": 1000,
                 "host_gid": 1000,
+                "setup_token": "test-setup-token",
             }),
             None,
             None,

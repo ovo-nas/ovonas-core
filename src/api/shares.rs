@@ -155,7 +155,7 @@ pub async fn create_share(
             comment: payload.comment,
             allowed_users: payload.allowed_users,
             allowed_groups: payload.allowed_groups,
-            nfs_clients: payload.nfs_clients.unwrap_or_else(|| "*".to_owned()),
+            nfs_clients: payload.nfs_clients.unwrap_or_default(),
         },
     )
     .await?;

@@ -78,8 +78,14 @@ pub async fn list_tasks(
     };
 
     let tasks = state.tasks.list(&filter).await?;
+    let can_view_all = matches!(auth.session.user.role, Role::Administrator);
+    let owner = UserId::new(auth.session.user.id);
     Ok(Json(TaskList {
-        items: tasks.iter().map(TaskView::from).collect(),
+        items: tasks
+            .iter()
+            .filter(|task| can_view_all || task.owner == Some(owner))
+            .map(TaskView::from)
+            .collect(),
     }))
 }
 
@@ -105,6 +111,14 @@ pub async fn get_task(
         .parse::<TaskId>()
         .map_err(|_| ApiError::task_not_found(&id))?;
     let task = state.tasks.get(task_id).await?;
+    if !matches!(auth.session.user.role, Role::Administrator)
+        && task.owner != Some(UserId::new(auth.session.user.id))
+    {
+        return Err(ApiError::forbidden(
+            "task.owner",
+            auth.session.user.role.as_str(),
+        ));
+    }
     Ok(Json(TaskView::from(&task)))
 }
 
@@ -135,6 +149,14 @@ pub async fn task_events(
         .map_err(|_| ApiError::task_not_found(&id))?;
     // 先确认任务存在：不存在时直接返回 404，而不是开一个永远发错误的流。
     let task = state.tasks.get(task_id).await?;
+    if !matches!(auth.session.user.role, Role::Administrator)
+        && task.owner != Some(UserId::new(auth.session.user.id))
+    {
+        return Err(ApiError::forbidden(
+            "task.owner",
+            auth.session.user.role.as_str(),
+        ));
+    }
 
     let initial = StreamState {
         tasks: state.tasks.clone(),

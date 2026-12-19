@@ -20,7 +20,7 @@ use ovonas_common::config::Config;
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{
     IdentityOperationResult, LinuxUserIdsResult, LinuxUserResult, Request as RpcRequestEnvelope,
-    RpcRequest, RpcResult, UserAuthResult, UserPasswordResult,
+    RpcRequest, RpcResult, SetupTokenResult, UserAuthResult, UserPasswordResult,
 };
 use ovonas_core::clock::ManualClock;
 use ovonas_core::{AppState, db, router, session};
@@ -164,6 +164,13 @@ impl MockHelper {
                                 RpcResult::Identity(IdentityOperationResult::Removed),
                             )
                         }
+                        RpcRequest::SetupTokenVerify(params) => {
+                            let valid = !params.token.trim().is_empty();
+                            ovonas_common::rpc::Response::ok(
+                                id,
+                                RpcResult::SetupToken(SetupTokenResult { valid }),
+                            )
+                        }
                         RpcRequest::LinuxUserNextIds(params) => ovonas_common::rpc::Response::ok(
                             id,
                             RpcResult::LinuxUserIds(LinuxUserIdsResult {
@@ -282,6 +289,7 @@ impl TestApp {
         config.database.path = dir.path().join("ovonas.db");
         config.database.backup_dir = dir.path().join("backups");
         config.web.dist_dir = dir.path().join("web");
+        config.web.allow_local_settings_fallback = true;
         config.helper.socket = dir.path().join("helper.sock");
         config.helper.timeout_ms = 200;
         let euid = MockHelper::allowed_uid();

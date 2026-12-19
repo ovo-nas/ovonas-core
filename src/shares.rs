@@ -209,16 +209,39 @@ pub fn validate_nfs_clients(clients: &str) -> Result<String, ApiError> {
     let mut out = Vec::new();
     for token in clients.split_whitespace() {
         if token.len() > 64
-            || token.contains(['(', ')', '\n', '\r', '\0', ','])
-            || !token.chars().all(|ch| {
-                ch.is_ascii_alphanumeric() || matches!(ch, '.' | ':' | '/' | '-' | '*' | '_')
-            })
+            || token.contains(['(', ')', '\n', '\r', '\0', ',', '*'])
+            || !token
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | ':' | '/' | '-' | '_'))
         {
-            return Err(ApiError::validation("NFS 客户端格式不合法", token));
+            return Err(ApiError::validation(
+                "NFS 客户端格式不合法（禁止通配符 *）",
+                token,
+            ));
         }
         out.push(token);
     }
     Ok(out.join(" "))
+}
+
+/// NFS（AUTH_SYS）无法按 ovoNAS 用户/组做内核级过滤：要求显式客户端列表，
+/// 并且不允许同时设置 allowed_users/allowed_groups，避免误以为已按用户收敛。
+fn validate_nfs_policy(
+    protocol: ShareProtocol,
+    allowed_users: &[i64],
+    allowed_groups: &[i64],
+    nfs_clients: &str,
+) -> Result<(), ApiError> {
+    if protocol == ShareProtocol::Nfs {
+        validate_nfs_clients(nfs_clients)?;
+        if !allowed_users.is_empty() || !allowed_groups.is_empty() {
+            return Err(ApiError::validation(
+                "NFS AUTH_SYS 不支持按用户/组过滤，请清空允许用户和用户组，使用客户端限制与目录权限",
+                "allowed_users/allowed_groups",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 列出共享；`protocol` 可选过滤。
@@ -261,6 +284,17 @@ pub async fn get(pool: &SqlitePool, id: &str) -> Result<ShareRecord, ApiError> {
 pub async fn create(pool: &SqlitePool, new: NewShare) -> Result<ShareRecord, ApiError> {
     let name = validate_name(&new.name)?;
     let path = validate_path(&new.path)?;
+    validate_nfs_policy(
+        new.protocol,
+        &new.allowed_users,
+        &new.allowed_groups,
+        &new.nfs_clients,
+    )?;
+    let stored_nfs_clients = if new.protocol == ShareProtocol::Nfs {
+        validate_nfs_clients(&new.nfs_clients)?
+    } else {
+        String::new()
+    };
     let now = Utc::now().to_rfc3339();
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
@@ -284,7 +318,7 @@ pub async fn create(pool: &SqlitePool, new: NewShare) -> Result<ShareRecord, Api
     )
     .bind(encode_ids(&new.allowed_users)?)
     .bind(encode_ids(&new.allowed_groups)?)
-    .bind(validate_nfs_clients(&new.nfs_clients)?)
+    .bind(stored_nfs_clients)
     .bind(now)
     .execute(pool)
     .await
@@ -298,7 +332,22 @@ pub async fn update(
     id: &str,
     patch: SharePatch,
 ) -> Result<ShareRecord, ApiError> {
-    get(pool, id).await?;
+    let current = get(pool, id).await?;
+    let effective_users = patch
+        .allowed_users
+        .as_deref()
+        .unwrap_or(&current.allowed_users);
+    let effective_groups = patch
+        .allowed_groups
+        .as_deref()
+        .unwrap_or(&current.allowed_groups);
+    let effective_clients = patch.nfs_clients.as_deref().unwrap_or(&current.nfs_clients);
+    validate_nfs_policy(
+        current.protocol,
+        effective_users,
+        effective_groups,
+        effective_clients,
+    )?;
     let mut tx = pool.begin().await.map_err(ApiError::from)?;
     let now = Utc::now().to_rfc3339();
 
@@ -358,8 +407,13 @@ pub async fn update(
             .map_err(ApiError::from)?;
     }
     if let Some(clients) = patch.nfs_clients {
+        let stored = if current.protocol == ShareProtocol::Nfs {
+            validate_nfs_clients(&clients)?
+        } else {
+            String::new()
+        };
         sqlx::query("UPDATE shares SET nfs_clients = ?1 WHERE id = ?2")
-            .bind(validate_nfs_clients(&clients)?)
+            .bind(stored)
             .bind(id)
             .execute(&mut *tx)
             .await
@@ -453,7 +507,7 @@ mod path_tests {
     #[test]
     fn nfs_clients_rejects_option_injection() {
         assert!(validate_nfs_clients("192.168.1.0/24").is_ok());
-        assert!(validate_nfs_clients("*").is_ok());
+        assert!(validate_nfs_clients("*").is_err());
         assert!(validate_nfs_clients("10.0.0.0/8(rw)").is_err());
         assert!(validate_nfs_clients("host\nno_root_squash").is_err());
     }

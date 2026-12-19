@@ -182,9 +182,11 @@ pub fn status_for_code(code: &str) -> StatusCode {
     match code {
         codes::VALIDATION | codes::FILE_PATH_INVALID => StatusCode::BAD_REQUEST,
         codes::UNAUTHENTICATED | codes::REAUTH_FAILED => StatusCode::UNAUTHORIZED,
-        codes::FORBIDDEN | codes::REAUTH_REQUIRED | codes::CSRF | codes::USER_DISABLED => {
-            StatusCode::FORBIDDEN
-        }
+        codes::FORBIDDEN
+        | codes::REAUTH_REQUIRED
+        | codes::CSRF
+        | codes::USER_DISABLED
+        | codes::SETUP_TOKEN_INVALID => StatusCode::FORBIDDEN,
         codes::SETTINGS_UNSUPPORTED_KEY => StatusCode::BAD_REQUEST,
         codes::LOCKED => StatusCode::LOCKED,
         codes::NOT_FOUND

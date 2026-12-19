@@ -669,6 +669,7 @@ pub async fn upload_file(
     let pool = load_pool(&state, &pool_id).await?;
     ensure_pool_mounted(&pool)?;
     let identity = load_identity(&state, &auth).await?;
+    let user_id = identity.user_id;
     let path = require_path(&query)?;
 
     let opened = call_file(
@@ -700,7 +701,9 @@ pub async fn upload_file(
                 while buffer.len() >= FILE_CHUNK_MAX as usize {
                     let rest = buffer.split_off(FILE_CHUNK_MAX as usize);
                     let part = std::mem::replace(&mut buffer, rest);
-                    if let Err(error) = write_chunk(&state, &session_id, offset, &part).await {
+                    if let Err(error) =
+                        write_chunk(&state, &session_id, user_id, offset, &part).await
+                    {
                         failure = Some(error);
                         break;
                     }
@@ -721,13 +724,13 @@ pub async fn upload_file(
     }
 
     if failure.is_none() && !buffer.is_empty() {
-        if let Err(error) = write_chunk(&state, &session_id, offset, &buffer).await {
+        if let Err(error) = write_chunk(&state, &session_id, user_id, offset, &buffer).await {
             failure = Some(error);
         }
     }
 
     if let Some(error) = failure {
-        let _ = abort_write(&state, &session_id).await;
+        let _ = abort_write(&state, &session_id, user_id).await;
         return Err(error);
     }
 
@@ -735,6 +738,7 @@ pub async fn upload_file(
         &state,
         RpcRequest::FileWriteClose(FileWriteCloseParams {
             session_id: session_id.clone(),
+            user_id,
         }),
     )
     .await;
@@ -742,7 +746,7 @@ pub async fn upload_file(
         Ok(FileOperationResult::WriteClose(entry)) => Ok(Json(entry)),
         Ok(_) => Err(ApiError::internal("Helper 返回了错误的上传结果类型")),
         Err(error) => {
-            let _ = abort_write(&state, &session_id).await;
+            let _ = abort_write(&state, &session_id, user_id).await;
             Err(error)
         }
     }
@@ -751,6 +755,7 @@ pub async fn upload_file(
 async fn write_chunk(
     state: &AppState,
     session_id: &str,
+    user_id: i64,
     offset: u64,
     bytes: &[u8],
 ) -> Result<(), ApiError> {
@@ -758,6 +763,7 @@ async fn write_chunk(
         state,
         RpcRequest::FileWriteChunk(FileWriteChunkParams {
             session_id: session_id.to_owned(),
+            user_id,
             offset,
             data: ovonas_common::rpc::encode_file_chunk(bytes),
         }),
@@ -769,11 +775,12 @@ async fn write_chunk(
     }
 }
 
-async fn abort_write(state: &AppState, session_id: &str) -> Result<(), ApiError> {
+async fn abort_write(state: &AppState, session_id: &str, user_id: i64) -> Result<(), ApiError> {
     let _ = call_file(
         state,
         RpcRequest::FileWriteAbort(FileWriteAbortParams {
             session_id: session_id.to_owned(),
+            user_id,
         }),
     )
     .await;
@@ -851,6 +858,7 @@ pub async fn download_file(
     let pool = load_pool(&state, &pool_id).await?;
     ensure_pool_mounted(&pool)?;
     let identity = load_identity(&state, &auth).await?;
+    let user_id = identity.user_id;
     let path = require_path(&query)?;
 
     let opened = call_file(
@@ -871,12 +879,15 @@ pub async fn download_file(
     let session_id = opened.session_id;
     let size = opened.size;
     let stream = futures_util::stream::try_unfold(
-        (helper, session_id, size, 0u64),
-        |(helper, session_id, size, offset)| async move {
+        (helper, session_id, size, user_id, 0u64),
+        |(helper, session_id, size, user_id, offset)| async move {
             if offset >= size {
                 let _ = helper
                     .call(&Request::new(RpcRequest::FileReadClose(
-                        FileReadCloseParams { session_id },
+                        FileReadCloseParams {
+                            session_id,
+                            user_id,
+                        },
                     )))
                     .await;
                 return Ok::<_, ApiError>(None);
@@ -886,6 +897,7 @@ pub async fn download_file(
                 .call(&Request::new(RpcRequest::FileReadChunk(
                     FileReadChunkParams {
                         session_id: session_id.clone(),
+                        user_id,
                         offset,
                         len,
                     },
@@ -906,7 +918,7 @@ pub async fn download_file(
             let next = offset + bytes.len() as u64;
             Ok(Some((
                 axum::body::Bytes::from(bytes),
-                (helper, session_id, size, next),
+                (helper, session_id, size, user_id, next),
             )))
         },
     );
@@ -994,6 +1006,7 @@ pub async fn create_file_task(
     Path(pool_id): Path<String>,
     Json(request): Json<FileTaskRequest>,
 ) -> Result<(StatusCode, Json<TaskAccepted>), ApiError> {
+    auth.require(Permission::FileRead)?;
     auth.require(Permission::FileWrite)?;
     let pool = load_pool(&state, &pool_id).await?;
     ensure_pool_mounted(&pool)?;

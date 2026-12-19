@@ -279,6 +279,7 @@ impl FileAccess {
         let result = self
             .call(RpcRequest::FileReadChunk(FileReadChunkParams {
                 session_id: handle.session_id.clone(),
+                user_id: self.identity.user_id,
                 offset,
                 len,
             }))
@@ -297,6 +298,7 @@ impl FileAccess {
         let _ = self
             .call(RpcRequest::FileReadClose(FileReadCloseParams {
                 session_id: handle.session_id.clone(),
+                user_id: self.identity.user_id,
             }))
             .await?;
         Ok(())
@@ -357,6 +359,7 @@ impl FileAccess {
         let result = self
             .call(RpcRequest::FileWriteChunk(FileWriteChunkParams {
                 session_id: session_id.to_owned(),
+                user_id: self.identity.user_id,
                 offset,
                 data: encode_file_chunk(bytes),
             }))
@@ -371,6 +374,7 @@ impl FileAccess {
         let result = self
             .call(RpcRequest::FileWriteClose(FileWriteCloseParams {
                 session_id: session_id.to_owned(),
+                user_id: self.identity.user_id,
             }))
             .await?;
         match result {
@@ -383,6 +387,7 @@ impl FileAccess {
         let _ = self
             .call(RpcRequest::FileWriteAbort(FileWriteAbortParams {
                 session_id: session_id.to_owned(),
+                user_id: self.identity.user_id,
             }))
             .await;
     }

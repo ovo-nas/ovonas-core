@@ -379,6 +379,15 @@ impl StorageTaskRunner {
 
     async fn file_transfer(&self, task: &Task) -> Result<Option<Value>, Problem> {
         let payload: FileTaskPayload = decode(task)?;
+        let owner = task
+            .owner
+            .ok_or_else(|| Problem::new(codes::VALIDATION, "文件任务缺少所有者"))?;
+        if owner.get() != payload.user_id {
+            return Err(Problem::new(
+                codes::VALIDATION,
+                "文件任务载荷身份与任务所有者不一致",
+            ));
+        }
         let source = normalize_file_path(&payload.source)?;
         let destination = normalize_file_path(&payload.destination)?;
         let destination_pool_id = payload

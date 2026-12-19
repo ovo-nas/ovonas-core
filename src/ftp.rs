@@ -148,6 +148,10 @@ impl Authenticator for FtpAuth {
             }
         };
         let Some(user) = user else {
+            if let Some(password) = creds.password.clone() {
+                let secret = ovonas_common::secret::SecretString::new(password);
+                let _ = crate::linux_auth::authenticate(&self.state, username, &secret).await;
+            }
             self.state.throttle.record_failure(username);
             audit_auth(&self.state, username, AuditOutcome::Failure).await;
             return Err(AuthenticationError::BadUser);

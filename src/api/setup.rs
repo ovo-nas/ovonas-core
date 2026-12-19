@@ -10,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use ovonas_common::audit::{Actor, AuditEvent, AuditOutcome, AuditSource};
 use ovonas_common::auth::Role;
 use ovonas_common::error::{Problem, codes};
+use ovonas_common::rpc::{Request, RpcRequest, RpcResult, SetupTokenVerifyParams};
 use ovonas_common::secret::SecretString;
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +37,9 @@ pub struct SetupAdminRequest {
     pub host_uid: Option<u32>,
     #[serde(default)]
     pub host_gid: Option<u32>,
+    /// 宿主机 root-only `/var/lib/ovonas/setup-token` 内容。
+    #[serde(default)]
+    pub setup_token: Option<String>,
 }
 
 /// 是否还没有任何 ovoNAS 用户。公开接口只返回布尔值，不泄露账号列表。
@@ -64,6 +68,43 @@ pub async fn create_admin(
             Problem::new(codes::CONFLICT, "ovoNAS 已完成初始化，请直接登录")
                 .with_detail("已存在账号，不能再次通过公开初始化接口创建管理员"),
         ));
+    }
+
+    // 匿名初始化必须持有 root 生成的安装令牌，防止公开实例被抢注首个 super_admin。
+    let setup_token = payload
+        .setup_token
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    if setup_token.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            Problem::new(codes::SETUP_TOKEN_INVALID, "缺少初始化令牌")
+                .with_detail("读取宿主机 /var/lib/ovonas/setup-token（需 root）并填写"),
+        ));
+    }
+    let verify = state
+        .helper
+        .call(&Request::new(RpcRequest::SetupTokenVerify(
+            SetupTokenVerifyParams { token: setup_token },
+        )))
+        .await;
+    match verify {
+        Ok(RpcResult::SetupToken(result)) if result.valid => {}
+        Ok(RpcResult::SetupToken(_)) => {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                Problem::new(codes::SETUP_TOKEN_INVALID, "初始化令牌无效"),
+            ));
+        }
+        Ok(RpcResult::Denied(problem)) => return Err(ApiError::from_problem(problem)),
+        Ok(other) => {
+            return Err(ApiError::internal(format!(
+                "Helper 返回了意外的初始化令牌结果：{other:?}"
+            )));
+        }
+        Err(error) => return Err(ApiError::from(error)),
     }
 
     users::validate_password(&payload.password)?;

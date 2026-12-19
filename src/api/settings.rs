@@ -82,7 +82,10 @@ pub async fn update_settings(
         Ok(RpcResult::Config(result)) => {
             crate::settings::view(&result.config, result.restart_required)
         }
-        Ok(RpcResult::Denied(problem)) if problem.code == codes::UNAVAILABLE => {
+        Ok(RpcResult::Denied(problem))
+            if problem.code == codes::UNAVAILABLE
+                && state.config.web.allow_local_settings_fallback =>
+        {
             crate::settings::apply(&config_path, &state.config, &patch)?
         }
         Ok(RpcResult::Denied(problem)) => return Err(ApiError::from_problem(problem)),
@@ -91,13 +94,20 @@ pub async fn update_settings(
                 "Helper 返回了非配置结果：{other:?}"
             )));
         }
-        Err(ovonas_rpc::ClientError::Denied(problem)) if problem.code == codes::UNAVAILABLE => {
+        Err(ovonas_rpc::ClientError::Denied(problem))
+            if problem.code == codes::UNAVAILABLE
+                && state.config.web.allow_local_settings_fallback =>
+        {
             crate::settings::apply(&config_path, &state.config, &patch)?
         }
         Err(ovonas_rpc::ClientError::Denied(problem)) => {
             return Err(ApiError::from_problem(problem));
         }
-        Err(_) => crate::settings::apply(&config_path, &state.config, &patch)?,
+        Err(error) if state.config.web.allow_local_settings_fallback => {
+            let _ = error;
+            crate::settings::apply(&config_path, &state.config, &patch)?
+        }
+        Err(error) => return Err(ApiError::from(error)),
     };
 
     state

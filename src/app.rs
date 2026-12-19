@@ -120,6 +120,7 @@ pub fn router(state: AppState) -> Router {
         // 未版本化的健康检查别名（systemd / 反向代理探针常用）。
         .route("/api/health", get(crate::api::health::health))
         .fallback_service(static_files)
+        .layer(axum::middleware::from_fn(security_headers))
         .layer(TraceLayer::new_for_http());
 
     if let Some(cors) = dev_cors(&state.config.web.dev_origins) {
@@ -127,6 +128,34 @@ pub fn router(state: AppState) -> Router {
     }
 
     app.with_state(state)
+}
+
+/// 基础浏览器安全响应头（CSP / nosniff / frame / referrer / permissions）。
+async fn security_headers(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    let add = |headers: &mut axum::http::HeaderMap, name: &'static str, value: &'static str| {
+        if let Ok(value) = HeaderValue::from_str(value) {
+            headers.insert(axum::http::HeaderName::from_static(name), value);
+        }
+    };
+    add(headers, "x-content-type-options", "nosniff");
+    add(headers, "x-frame-options", "DENY");
+    add(headers, "referrer-policy", "no-referrer");
+    add(
+        headers,
+        "permissions-policy",
+        "camera=(), microphone=(), geolocation=()",
+    );
+    add(
+        headers,
+        "content-security-policy",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
+    );
+    response
 }
 
 /// 开发模式跨域：仅在配置了 `web.dev_origins` 时启用，且必须显式列出来源

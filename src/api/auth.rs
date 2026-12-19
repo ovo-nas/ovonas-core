@@ -157,6 +157,7 @@ pub async fn login(
     let found = admin::find_by_username(&state.db, &username).await?;
 
     let Some(user) = found else {
+        let _ = crate::linux_auth::authenticate(&state, &username, &payload.password).await;
         record_login_failure(&state, &username, "用户不存在").await;
         return Err(invalid_credentials(&state, &username));
     };
@@ -323,10 +324,9 @@ pub async fn reauth(
         ));
     }
 
-    let admin_user = payload
-        .admin_user
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| auth.session.user.username.clone());
+    // 二次认证只能针对当前登录用户映射的 Linux 账号；忽略请求体中的
+    // admin_user，避免已登录用户指定任意宿主机用户名进行 PAM 爆破。
+    let admin_user = auth.session.user.username.clone();
 
     let params = VerifyPasswordParams {
         admin_user: admin_user.clone(),

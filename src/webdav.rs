@@ -273,6 +273,8 @@ async fn authenticate(
         }
     };
     let Some(user) = user else {
+        let secret = SecretString::new(password.to_owned());
+        let _ = crate::linux_auth::authenticate(state, username, &secret).await;
         state.throttle.record_failure(username);
         audit_auth(state, username, AuditOutcome::Failure).await;
         return Err(());
@@ -372,12 +374,24 @@ impl ShareFs {
         }
     }
 
+    fn like_tree_prefix(path: &str) -> String {
+        let mut escaped = String::with_capacity(path.len() + 4);
+        for ch in path.chars() {
+            if matches!(ch, '\\' | '%' | '_') {
+                escaped.push('\\');
+            }
+            escaped.push(ch);
+        }
+        escaped.push_str("/%");
+        escaped
+    }
+
     async fn delete_props(&self, rel: &str) {
         let full = self.full_path(rel);
-        let prefix = format!("{full}/%");
+        let prefix = Self::like_tree_prefix(&full);
         if let Err(error) = sqlx::query(
             "DELETE FROM webdav_properties WHERE pool_id = ?1 \
-             AND (path = ?2 OR path LIKE ?3)",
+             AND (path = ?2 OR path LIKE ?3 ESCAPE '\\')",
         )
         .bind(&self.pool_id)
         .bind(&full)
@@ -398,20 +412,20 @@ impl ShareFs {
         let result: Result<(), sqlx::Error> = async {
             let mut tx = self.state.db.begin().await?;
             // 覆盖目标时，目标路径原有的死属性一并清理。
-            let to_prefix = format!("{to}/%");
+            let to_prefix = Self::like_tree_prefix(&to);
             sqlx::query(
                 "DELETE FROM webdav_properties WHERE pool_id = ?1 \
-                 AND (path = ?2 OR path LIKE ?3)",
+                 AND (path = ?2 OR path LIKE ?3 ESCAPE '\\')",
             )
             .bind(&self.pool_id)
             .bind(&to)
             .bind(&to_prefix)
             .execute(&mut *tx)
             .await?;
-            let from_prefix = format!("{from}/%");
+            let from_prefix = Self::like_tree_prefix(&from);
             let rows = sqlx::query(
                 "SELECT id, path FROM webdav_properties \
-                 WHERE pool_id = ?1 AND (path = ?2 OR path LIKE ?3)",
+                 WHERE pool_id = ?1 AND (path = ?2 OR path LIKE ?3 ESCAPE '\\')",
             )
             .bind(&self.pool_id)
             .bind(&from)
