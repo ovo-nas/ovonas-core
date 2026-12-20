@@ -45,7 +45,10 @@ pub fn router() -> Router<AppState> {
         .route("/apps/{id}", get(apps::get_app))
         .route("/apps/{id}/install", post(apps::install_app))
         .route("/runtime", get(runtime::get_runtime))
-        .route("/runtime/containers", get(runtime::list_containers))
+        .route(
+            "/runtime/containers",
+            get(runtime::list_containers).post(runtime::create_container),
+        )
         .route(
             "/runtime/containers/{id}/logs",
             get(runtime::container_logs),
@@ -67,7 +70,35 @@ pub fn router() -> Router<AppState> {
             post(runtime::remove_container),
         )
         .route("/runtime/images", get(runtime::list_images))
+        .route("/runtime/images/pull", post(runtime::pull_image))
         .route("/runtime/images/{id}/remove", post(runtime::remove_image))
+        .route("/runtime/compose", get(runtime::list_compose))
+        .route(
+            "/runtime/compose/{project}/{action}",
+            post(runtime::compose_action),
+        )
+        .route(
+            "/runtime/networks",
+            get(runtime::list_networks).post(runtime::create_network),
+        )
+        .route(
+            "/runtime/networks/{name}",
+            axum::routing::delete(runtime::remove_network),
+        )
+        .route("/runtime/preferences", get(runtime::get_preferences))
+        .route(
+            "/runtime/preferences/mirrors",
+            axum::routing::put(runtime::set_mirrors),
+        )
+        .route(
+            "/runtime/preferences/proxy",
+            axum::routing::put(runtime::set_proxy),
+        )
+        .route(
+            "/runtime/preferences/service",
+            axum::routing::put(runtime::set_service),
+        )
+        .route("/runtime/registry/search", get(runtime::registry_search))
         .route("/runtime/install", post(runtime::install_runtime))
         .route("/system/info", get(system::system_info))
         .route("/system/metrics", get(system::metrics))
@@ -204,6 +235,14 @@ pub(crate) fn rpc_result_kind(result: &ovonas_common::rpc::RpcResult) -> &'stati
         RpcResult::RuntimeAction(_) => "runtime_action",
         RpcResult::RuntimeImages(_) => "runtime_images",
         RpcResult::RuntimeImageAction(_) => "runtime_image_action",
+        RpcResult::RuntimeContainerCreated(_) => "runtime_container_created",
+        RpcResult::RuntimeImagePulled(_) => "runtime_image_pulled",
+        RpcResult::RuntimeComposeProjects(_) => "runtime_compose_projects",
+        RpcResult::RuntimeComposeAction(_) => "runtime_compose_action",
+        RpcResult::RuntimeNetworks(_) => "runtime_networks",
+        RpcResult::RuntimeNetworkAction(_) => "runtime_network_action",
+        RpcResult::RuntimePreferences(_) => "runtime_preferences",
+        RpcResult::RuntimeAutostart(_) => "runtime_autostart",
         RpcResult::File(_) => "file",
         RpcResult::Denied(_) => "denied",
     }

@@ -198,7 +198,9 @@ pub fn status_for_code(code: &str) -> StatusCode {
         | codes::STORAGE_DEVICE_UNKNOWN
         | codes::FILE_NOT_FOUND
         | codes::RUNTIME_CONTAINER_NOT_FOUND
-        | codes::RUNTIME_IMAGE_NOT_FOUND => StatusCode::NOT_FOUND,
+        | codes::RUNTIME_IMAGE_NOT_FOUND
+        | codes::RUNTIME_COMPOSE_NOT_FOUND
+        | codes::RUNTIME_NETWORK_NOT_FOUND => StatusCode::NOT_FOUND,
         codes::CONFLICT
         | codes::USERNAME_TAKEN
         | codes::USER_LAST_ADMIN
@@ -225,7 +227,10 @@ pub fn status_for_code(code: &str) -> StatusCode {
         codes::RUNTIME_NOT_INSTALLED | codes::RUNTIME_UNAVAILABLE => {
             StatusCode::SERVICE_UNAVAILABLE
         }
-        codes::RUNTIME_COMMAND_FAILED | codes::RUNTIME_ROOTLESS_SETUP => StatusCode::CONFLICT,
+        codes::RUNTIME_COMMAND_FAILED | codes::RUNTIME_ROOTLESS_SETUP | codes::RUNTIME_DISABLED => {
+            StatusCode::CONFLICT
+        }
+        codes::RUNTIME_REGISTRY_UNAVAILABLE => StatusCode::BAD_GATEWAY,
         codes::UNAVAILABLE => StatusCode::SERVICE_UNAVAILABLE,
         codes::TIMEOUT => StatusCode::GATEWAY_TIMEOUT,
         codes::RPC_PROTOCOL | codes::RPC_UNKNOWN_METHOD | codes::RPC_FRAME_TOO_LARGE => {

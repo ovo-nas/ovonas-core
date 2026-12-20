@@ -123,6 +123,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.start_workers();
     // 存储池成员盘离线监控：自动卸载失联的池并在主页产生告警。
     ovonas_core::storage_monitor::spawn(state.clone());
+    // 用户态 Podman 开机自动启动带 ovonas.autostart=true 标签的托管容器。
+    ovonas_core::runtime_autostart::spawn(state.clone());
 
     ovonas_core::app::warn_if_missing_dist(&config.web.dist_dir);
 

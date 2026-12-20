@@ -476,6 +476,11 @@ fn parse_operation_kind(value: &str) -> Option<OperationKind> {
         "container.restart" => Op::ContainerRestart,
         "container.remove" => Op::ContainerRemove,
         "image.remove" => Op::ImageRemove,
+        "container.create" => Op::ContainerCreate,
+        "image.pull" => Op::ImagePull,
+        "compose.manage" => Op::ComposeManage,
+        "network.manage" => Op::NetworkManage,
+        "runtime.settings" => Op::RuntimeSettings,
         "audit.clear" => Op::AuditClear,
         _ => return None,
     })

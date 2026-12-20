@@ -7,18 +7,26 @@
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use ovonas_common::auth::Permission;
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::rpc::{
-    ContainerAction, ContainerList, ContainerLogs, GetRuntimeStatusParams, ImageRemoveOutcome,
-    OperationKind, Request, RpcRequest, RpcResult, RuntimeActionOutcome,
-    RuntimeContainerActionParams, RuntimeContainerLogsParams, RuntimeImageList,
-    RuntimeImageRemoveParams, RuntimeListContainersParams, RuntimeListImagesParams, RuntimeStatus,
-    TicketToken, TicketUse, container_action_digest, container_action_target, image_remove_digest,
-    image_remove_target, is_valid_container_id, is_valid_image_id,
+    ComposeAction, ComposeOutcome, ComposeProjectList, ContainerAction, ContainerList,
+    ContainerLogs, GetRuntimeStatusParams, ImagePullOutcome, ImageRemoveOutcome, NetworkAction,
+    NetworkOutcome, OperationKind, ProxySettingsInput, Request, RpcRequest, RpcResult,
+    RuntimeActionOutcome, RuntimeComposeActionParams, RuntimeComposeListParams,
+    RuntimeContainerActionParams, RuntimeContainerCreateParams, RuntimeContainerCreated,
+    RuntimeContainerLogsParams, RuntimeImageList, RuntimeImagePullParams, RuntimeImageRemoveParams,
+    RuntimeListContainersParams, RuntimeListImagesParams, RuntimeNetworkActionParams,
+    RuntimeNetworkList, RuntimeNetworkListParams, RuntimePreferences, RuntimePreferencesGetParams,
+    RuntimePreferencesSetMirrorsParams, RuntimePreferencesSetProxyParams,
+    RuntimePreferencesSetServiceParams, RuntimeStatus, TicketToken, TicketUse,
+    compose_action_digest, container_action_digest, container_action_target,
+    container_create_digest, image_pull_digest, image_remove_digest, image_remove_target,
+    is_valid_container_id, is_valid_image_id, network_action_digest, runtime_settings_digest,
 };
+use serde::Deserialize;
 
 use crate::api::auth::AuthUser;
 use crate::app::AppState;
@@ -282,6 +290,503 @@ pub async fn remove_image(
         Err(ovonas_rpc::ClientError::Denied(problem)) => Err(ApiError::from_problem(problem)),
         Err(error) => Err(ApiError::unavailable(error.to_string())),
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateContainerBody {
+    pub name: String,
+    pub image: String,
+    #[serde(default)]
+    pub ports: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub volumes: Vec<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default = "default_restart")]
+    pub restart: String,
+    #[serde(default)]
+    pub autostart: bool,
+}
+
+fn default_restart() -> String {
+    "no".to_owned()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PullImageBody {
+    pub image: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ComposeBody {
+    #[serde(default)]
+    pub compose: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NetworkBody {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MirrorsBody {
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProxyBody {
+    pub proxy: ProxySettingsInput,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ServiceBody {
+    pub service_enabled: bool,
+    #[serde(default)]
+    pub auto_start: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RegistryQuery {
+    #[serde(default)]
+    pub q: String,
+    #[serde(default)]
+    pub page: Option<u32>,
+    #[serde(default)]
+    pub page_size: Option<u32>,
+}
+
+fn header_ticket(
+    headers: &HeaderMap,
+    op: OperationKind,
+    target: &str,
+    digest: String,
+) -> Result<TicketUse, ApiError> {
+    let raw = headers
+        .get("x-ovonas-ticket")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ApiError::from_problem(
+                Problem::new(codes::REAUTH_REQUIRED, "缺少二次认证票据").with_detail(format!(
+                    "先调用 POST /api/v1/auth/reauth（op={}）",
+                    op.as_str()
+                )),
+            )
+        })?;
+    Ok(TicketUse {
+        token: TicketToken::new(raw.to_owned()),
+        op,
+        target: target.to_owned(),
+        operation_digest: digest,
+    })
+}
+
+fn map_rpc<T>(
+    result: Result<RpcResult, ovonas_rpc::ClientError>,
+    expected: impl FnOnce(RpcResult) -> Option<T>,
+    kind: &str,
+) -> Result<T, ApiError> {
+    match result {
+        Ok(value) => expected(value)
+            .ok_or_else(|| ApiError::internal(format!("Helper 返回了非 {kind} 结果"))),
+        Err(ovonas_rpc::ClientError::Denied(problem)) => Err(ApiError::from_problem(problem)),
+        Err(error) => Err(ApiError::unavailable(error.to_string())),
+    }
+}
+
+/// `POST /api/v1/runtime/containers`：创建并启动容器。
+pub async fn create_container(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateContainerBody>,
+) -> Result<Json<RuntimeContainerCreated>, ApiError> {
+    auth.require(Permission::AppManage)?;
+    let digest = container_create_digest(
+        &body.name,
+        &body.image,
+        &body.ports,
+        &body.env,
+        &body.volumes,
+        &body.command,
+        &body.restart,
+        body.autostart,
+    );
+    let ticket = header_ticket(&headers, OperationKind::ContainerCreate, &body.name, digest)?;
+    let result = state
+        .helper
+        .call_with_timeout(
+            &Request::new(RpcRequest::RuntimeContainerCreate(
+                RuntimeContainerCreateParams {
+                    user_id: auth.session.user.id,
+                    ticket,
+                    name: body.name,
+                    image: body.image,
+                    ports: body.ports,
+                    env: body.env,
+                    volumes: body.volumes,
+                    command: body.command,
+                    restart: body.restart,
+                    autostart: body.autostart,
+                },
+            )),
+            Duration::from_secs(900),
+        )
+        .await;
+    map_rpc(
+        result,
+        |value| match value {
+            RpcResult::RuntimeContainerCreated(created) => Some(created),
+            _ => None,
+        },
+        "容器创建",
+    )
+    .map(Json)
+}
+
+/// `POST /api/v1/runtime/images/pull`：拉取镜像。
+pub async fn pull_image(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PullImageBody>,
+) -> Result<Json<ImagePullOutcome>, ApiError> {
+    auth.require(Permission::AppManage)?;
+    let ticket = header_ticket(
+        &headers,
+        OperationKind::ImagePull,
+        &body.image,
+        image_pull_digest(&body.image),
+    )?;
+    let result = state
+        .helper
+        .call_with_timeout(
+            &Request::new(RpcRequest::RuntimeImagePull(RuntimeImagePullParams {
+                user_id: auth.session.user.id,
+                ticket,
+                image: body.image,
+            })),
+            Duration::from_secs(900),
+        )
+        .await;
+    map_rpc(
+        result,
+        |value| match value {
+            RpcResult::RuntimeImagePulled(outcome) => Some(outcome),
+            _ => None,
+        },
+        "镜像拉取",
+    )
+    .map(Json)
+}
+
+/// `GET /api/v1/runtime/compose`：Compose 项目列表。
+pub async fn list_compose(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<ComposeProjectList>, ApiError> {
+    auth.require(Permission::SystemView)?;
+    let result = state
+        .helper
+        .call_with_timeout(
+            &Request::new(RpcRequest::RuntimeComposeList(RuntimeComposeListParams {
+                user_id: auth.session.user.id,
+            })),
+            Duration::from_secs(60),
+        )
+        .await;
+    map_rpc(
+        result,
+        |value| match value {
+            RpcResult::RuntimeComposeProjects(list) => Some(list),
+            _ => None,
+        },
+        "Compose 项目",
+    )
+    .map(Json)
+}
+
+/// `POST /api/v1/runtime/compose/{project}/{action}`
+pub async fn compose_action(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path((project, action)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<ComposeBody>,
+) -> Result<Json<ComposeOutcome>, ApiError> {
+    auth.require(Permission::AppManage)?;
+    let action = ComposeAction::parse(&action).ok_or_else(|| {
+        ApiError::validation("不支持的 Compose 动作", "up/start/stop/restart/down/remove")
+    })?;
+    let digest = compose_action_digest(action, &project);
+    let ticket = header_ticket(&headers, OperationKind::ComposeManage, &project, digest)?;
+    let result = state
+        .helper
+        .call_with_timeout(
+            &Request::new(RpcRequest::RuntimeComposeAction(
+                RuntimeComposeActionParams {
+                    user_id: auth.session.user.id,
+                    project,
+                    action,
+                    compose: body.compose,
+                    ticket,
+                },
+            )),
+            Duration::from_secs(900),
+        )
+        .await;
+    map_rpc(
+        result,
+        |value| match value {
+            RpcResult::RuntimeComposeAction(outcome) => Some(outcome),
+            _ => None,
+        },
+        "Compose 操作",
+    )
+    .map(Json)
+}
+
+/// `GET /api/v1/runtime/networks`
+pub async fn list_networks(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<RuntimeNetworkList>, ApiError> {
+    auth.require(Permission::SystemView)?;
+    let result = state
+        .helper
+        .call(&Request::new(RpcRequest::RuntimeNetworkList(
+            RuntimeNetworkListParams {
+                user_id: auth.session.user.id,
+            },
+        )))
+        .await;
+    map_rpc(
+        result,
+        |value| match value {
+            RpcResult::RuntimeNetworks(list) => Some(list),
+            _ => None,
+        },
+        "网络列表",
+    )
+    .map(Json)
+}
+
+/// `POST /api/v1/runtime/networks`
+pub async fn create_network(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<NetworkBody>,
+) -> Result<Json<NetworkOutcome>, ApiError> {
+    auth.require(Permission::AppManage)?;
+    let digest = network_action_digest(NetworkAction::Create, &body.name);
+    let ticket = header_ticket(&headers, OperationKind::NetworkManage, &body.name, digest)?;
+    let result = state
+        .helper
+        .call(&Request::new(RpcRequest::RuntimeNetworkAction(
+            RuntimeNetworkActionParams {
+                user_id: auth.session.user.id,
+                action: NetworkAction::Create,
+                name: body.name,
+                ticket,
+            },
+        )))
+        .await;
+    map_rpc(
+        result,
+        |value| match value {
+            RpcResult::RuntimeNetworkAction(outcome) => Some(outcome),
+            _ => None,
+        },
+        "网络创建",
+    )
+    .map(Json)
+}
+
+/// `DELETE /api/v1/runtime/networks/{name}`
+pub async fn remove_network(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<NetworkOutcome>, ApiError> {
+    auth.require(Permission::AppManage)?;
+    let digest = network_action_digest(NetworkAction::Remove, &name);
+    let ticket = header_ticket(&headers, OperationKind::NetworkManage, &name, digest)?;
+    let result = state
+        .helper
+        .call(&Request::new(RpcRequest::RuntimeNetworkAction(
+            RuntimeNetworkActionParams {
+                user_id: auth.session.user.id,
+                action: NetworkAction::Remove,
+                name,
+                ticket,
+            },
+        )))
+        .await;
+    map_rpc(
+        result,
+        |value| match value {
+            RpcResult::RuntimeNetworkAction(outcome) => Some(outcome),
+            _ => None,
+        },
+        "网络删除",
+    )
+    .map(Json)
+}
+
+/// `GET /api/v1/runtime/preferences`
+pub async fn get_preferences(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<RuntimePreferences>, ApiError> {
+    auth.require(Permission::SystemView)?;
+    let result = state
+        .helper
+        .call(&Request::new(RpcRequest::RuntimePreferencesGet(
+            RuntimePreferencesGetParams {
+                user_id: auth.session.user.id,
+            },
+        )))
+        .await;
+    map_rpc(
+        result,
+        |value| match value {
+            RpcResult::RuntimePreferences(prefs) => Some(prefs),
+            _ => None,
+        },
+        "运行时偏好",
+    )
+    .map(Json)
+}
+
+/// `PUT /api/v1/runtime/preferences/mirrors`
+pub async fn set_mirrors(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<MirrorsBody>,
+) -> Result<Json<RuntimePreferences>, ApiError> {
+    auth.require(Permission::AppManage)?;
+    let ticket = header_ticket(
+        &headers,
+        OperationKind::RuntimeSettings,
+        "runtime/preferences",
+        runtime_settings_digest("mirrors"),
+    )?;
+    let result = state
+        .helper
+        .call(&Request::new(RpcRequest::RuntimePreferencesSetMirrors(
+            RuntimePreferencesSetMirrorsParams {
+                user_id: auth.session.user.id,
+                mirrors: body.mirrors,
+                ticket,
+            },
+        )))
+        .await;
+    map_rpc(
+        result,
+        |value| match value {
+            RpcResult::RuntimePreferences(prefs) => Some(prefs),
+            _ => None,
+        },
+        "加速源设置",
+    )
+    .map(Json)
+}
+
+/// `PUT /api/v1/runtime/preferences/proxy`
+pub async fn set_proxy(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ProxyBody>,
+) -> Result<Json<RuntimePreferences>, ApiError> {
+    auth.require(Permission::AppManage)?;
+    let ticket = header_ticket(
+        &headers,
+        OperationKind::RuntimeSettings,
+        "runtime/preferences",
+        runtime_settings_digest("proxy"),
+    )?;
+    let result = state
+        .helper
+        .call(&Request::new(RpcRequest::RuntimePreferencesSetProxy(
+            RuntimePreferencesSetProxyParams {
+                user_id: auth.session.user.id,
+                proxy: body.proxy,
+                ticket,
+            },
+        )))
+        .await;
+    map_rpc(
+        result,
+        |value| match value {
+            RpcResult::RuntimePreferences(prefs) => Some(prefs),
+            _ => None,
+        },
+        "代理设置",
+    )
+    .map(Json)
+}
+
+/// `PUT /api/v1/runtime/preferences/service`
+pub async fn set_service(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ServiceBody>,
+) -> Result<Json<RuntimePreferences>, ApiError> {
+    auth.require(Permission::AppManage)?;
+    let ticket = header_ticket(
+        &headers,
+        OperationKind::RuntimeSettings,
+        "runtime/preferences",
+        runtime_settings_digest("service"),
+    )?;
+    let result = state
+        .helper
+        .call_with_timeout(
+            &Request::new(RpcRequest::RuntimePreferencesSetService(
+                RuntimePreferencesSetServiceParams {
+                    user_id: auth.session.user.id,
+                    service_enabled: body.service_enabled,
+                    auto_start: body.auto_start,
+                    ticket,
+                },
+            )),
+            Duration::from_secs(90),
+        )
+        .await;
+    map_rpc(
+        result,
+        |value| match value {
+            RpcResult::RuntimePreferences(prefs) => Some(prefs),
+            _ => None,
+        },
+        "服务设置",
+    )
+    .map(Json)
+}
+
+/// `GET /api/v1/runtime/registry/search`
+pub async fn registry_search(
+    auth: AuthUser,
+    Query(query): Query<RegistryQuery>,
+) -> Result<Json<crate::registry::RegistrySearchResult>, ApiError> {
+    auth.require(Permission::SystemView)?;
+    crate::registry::search(
+        &query.q,
+        query.page.unwrap_or(1),
+        query.page_size.unwrap_or(20),
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from_problem)
 }
 
 /// `POST /api/v1/runtime/install`

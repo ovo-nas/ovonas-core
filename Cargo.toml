@@ -54,6 +54,8 @@ futures-util = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
+# 仅用于镜像仓库搜索（Docker Hub 公共 API）；固定 host + rustls，不接受用户传入域名。
+reqwest = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
