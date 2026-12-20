@@ -849,17 +849,49 @@ pub async fn set_storage(
 /// `GET /api/v1/runtime/registry/search`
 pub async fn registry_search(
     auth: AuthUser,
+    State(state): State<AppState>,
     Query(query): Query<RegistryQuery>,
 ) -> Result<Json<crate::registry::RegistrySearchResult>, ApiError> {
     auth.require(Permission::SystemView)?;
-    crate::registry::search(
-        &query.q,
-        query.page.unwrap_or(1),
-        query.page_size.unwrap_or(20),
-    )
-    .await
-    .map(Json)
-    .map_err(ApiError::from_problem)
+    let page = query.page.unwrap_or(1);
+    let page_size = query.page_size.unwrap_or(20);
+    // 读取当前用户加速源以决定搜索提供方：1ms 加速源优先使用其公开搜索接口。
+    let mirrors = match state
+        .helper
+        .call_with_timeout(
+            &Request::new(RpcRequest::RuntimePreferencesGet(
+                RuntimePreferencesGetParams {
+                    user_id: auth.session.user.id,
+                },
+            )),
+            Duration::from_secs(5),
+        )
+        .await
+    {
+        Ok(RpcResult::RuntimePreferences(prefs)) => prefs.mirrors,
+        _ => Vec::new(),
+    };
+    if crate::registry::mirrors_prefer_1ms(&mirrors) {
+        match crate::registry::search_1ms(&query.q, page, page_size).await {
+            Ok(result) => return Ok(Json(result)),
+            Err(problem) => tracing::warn!(
+                code = %problem.code,
+                detail = ?problem.detail,
+                "1ms 镜像搜索失败，回退到 Docker Hub 搜索"
+            ),
+        }
+    }
+    match crate::registry::search(&query.q, page, page_size).await {
+        Ok(result) => Ok(Json(result)),
+        Err(primary) => {
+            if !crate::registry::mirrors_prefer_1ms(&mirrors) {
+                if let Ok(result) = crate::registry::search_1ms(&query.q, page, page_size).await {
+                    return Ok(Json(result));
+                }
+            }
+            Err(ApiError::from_problem(primary))
+        }
+    }
 }
 
 /// `POST /api/v1/runtime/install`
