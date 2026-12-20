@@ -98,6 +98,10 @@ pub fn router() -> Router<AppState> {
             "/runtime/preferences/service",
             axum::routing::put(runtime::set_service),
         )
+        .route(
+            "/runtime/preferences/storage",
+            axum::routing::put(runtime::set_storage),
+        )
         .route("/runtime/registry/search", get(runtime::registry_search))
         .route("/runtime/install", post(runtime::install_runtime))
         .route("/system/info", get(system::system_info))

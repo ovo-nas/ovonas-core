@@ -69,7 +69,7 @@ fn parse_pool_id(raw: &str) -> Result<PoolId, ApiError> {
     })
 }
 
-async fn load_pool(state: &AppState, raw: &str) -> Result<PoolRecord, ApiError> {
+pub(crate) async fn load_pool(state: &AppState, raw: &str) -> Result<PoolRecord, ApiError> {
     let id = parse_pool_id(raw)?;
     state.storage.get(id).await
 }

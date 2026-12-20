@@ -21,11 +21,13 @@ use ovonas_common::rpc::{
     RuntimeListContainersParams, RuntimeListImagesParams, RuntimeNetworkActionParams,
     RuntimeNetworkList, RuntimeNetworkListParams, RuntimePreferences, RuntimePreferencesGetParams,
     RuntimePreferencesSetMirrorsParams, RuntimePreferencesSetProxyParams,
-    RuntimePreferencesSetServiceParams, RuntimeStatus, TicketToken, TicketUse,
-    compose_action_digest, container_action_digest, container_action_target,
-    container_create_digest, image_pull_digest, image_remove_digest, image_remove_target,
-    is_valid_container_id, is_valid_image_id, network_action_digest, runtime_settings_digest,
+    RuntimePreferencesSetServiceParams, RuntimePreferencesSetStorageParams, RuntimeStatus,
+    TicketToken, TicketUse, compose_action_digest, container_action_digest,
+    container_action_target, container_create_digest, image_pull_digest, image_remove_digest,
+    image_remove_target, is_valid_container_id, is_valid_image_id, network_action_digest,
+    runtime_settings_digest, runtime_storage_digest,
 };
+use ovonas_storage::pool::PoolStatus;
 use serde::Deserialize;
 
 use crate::api::auth::AuthUser;
@@ -769,6 +771,77 @@ pub async fn set_service(
             _ => None,
         },
         "服务设置",
+    )
+    .map(Json)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StorageBody {
+    /// 目标存储池 UUID；`null` / 省略表示切回系统默认位置。
+    #[serde(default)]
+    storage_pool_id: Option<String>,
+}
+
+/// `PUT /api/v1/runtime/preferences/storage`
+pub async fn set_storage(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<StorageBody>,
+) -> Result<Json<RuntimePreferences>, ApiError> {
+    auth.require(Permission::AppManage)?;
+    let requested = body
+        .storage_pool_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let (pool_id, mount_path) = match requested {
+        Some(raw) => {
+            let pool = crate::api::storage::load_pool(&state, &raw).await?;
+            if pool.status != PoolStatus::Online {
+                return Err(ApiError::from_problem(
+                    Problem::new(codes::CONFLICT, "存储池当前未挂载，无法作为运行时存储位置")
+                        .with_detail(format!(
+                            "{}（{}，状态 {}）",
+                            pool.name,
+                            pool.mount_path,
+                            pool.status.as_str()
+                        )),
+                ));
+            }
+            (Some(pool.id.to_string()), Some(pool.mount_path))
+        }
+        None => (None, None),
+    };
+    let digest = runtime_storage_digest(pool_id.as_deref());
+    let ticket = header_ticket(
+        &headers,
+        OperationKind::RuntimeSettings,
+        "runtime/preferences",
+        digest,
+    )?;
+    let result = state
+        .helper
+        .call_with_timeout(
+            &Request::new(RpcRequest::RuntimePreferencesSetStorage(
+                RuntimePreferencesSetStorageParams {
+                    user_id: auth.session.user.id,
+                    storage_pool_id: pool_id,
+                    mount_path,
+                    ticket,
+                },
+            )),
+            Duration::from_secs(900),
+        )
+        .await;
+    map_rpc(
+        result,
+        |value| match value {
+            RpcResult::RuntimePreferences(prefs) => Some(prefs),
+            _ => None,
+        },
+        "存储位置设置",
     )
     .map(Json)
 }
