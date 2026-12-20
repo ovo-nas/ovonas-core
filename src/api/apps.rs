@@ -1,7 +1,7 @@
 //! `/api/v1/apps`：本地 Compose Catalog 的浏览与安装入口（§8）。
 //!
 //! v1 只读取本地 Catalog 目录并展示 Compose/README/风险；
-//! 真正通过 Docker Compose 部署需要后续的 Runtime Provider 与 Task 执行器。
+//! 真正通过用户态 Podman + Compose 安全子集部署需要后续的 Runtime Provider 与 Task 执行器（ADR-0022）。
 
 use axum::Json;
 use axum::extract::{Path, State};

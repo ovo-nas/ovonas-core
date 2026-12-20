@@ -333,8 +333,11 @@ fn walk_compose(value: &serde_yaml::Value, risks: &mut Vec<String>) {
             }
         }
         serde_yaml::Value::String(text) => {
-            if text.contains("docker.sock") {
-                push_once(risks, "挂载 docker.sock：等效于宿主机 root".to_owned());
+            if text.contains("docker.sock") || text.contains("podman.sock") {
+                push_once(
+                    risks,
+                    "挂载容器运行时 socket（docker/podman.sock）：可能绕过隔离".to_owned(),
+                );
             }
             if text.starts_with("/proc") || text.starts_with("/sys") || text.starts_with("/dev/") {
                 push_once(risks, "挂载了敏感宿主机路径/设备".to_owned());
@@ -382,8 +385,11 @@ fn scan_risks_text(compose: &str, risks: &mut Vec<String>) {
     if lower.contains("cap_add") {
         push_once(risks, "cap_add：追加了 Linux capabilities".to_owned());
     }
-    if lower.contains("docker.sock") {
-        push_once(risks, "挂载 docker.sock：等效于宿主机 root".to_owned());
+    if lower.contains("docker.sock") || lower.contains("podman.sock") {
+        push_once(
+            risks,
+            "挂载容器运行时 socket（docker/podman.sock）：可能绕过隔离".to_owned(),
+        );
     }
     if lower.contains("/proc") || lower.contains("/sys") || lower.contains("devices:") {
         push_once(risks, "挂载了敏感宿主机路径/设备".to_owned());
@@ -411,9 +417,9 @@ mod tests {
         let comments = "services:\n  app:\n    # privileged: true\n    image: nginx\n";
         assert!(scan_risks(comments).is_empty());
 
-        let mounts = "services:\n  app:\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n      - /proc:/host/proc\n";
+        let mounts = "services:\n  app:\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n      - /run/podman/podman.sock:/run/podman/podman.sock\n      - /proc:/host/proc\n";
         let risks = scan_risks(mounts);
-        assert!(risks.iter().any(|r| r.contains("docker.sock")));
+        assert!(risks.iter().any(|r| r.contains("socket")));
         assert!(risks.iter().any(|r| r.contains("敏感")));
     }
 

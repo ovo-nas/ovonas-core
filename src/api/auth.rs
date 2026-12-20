@@ -471,6 +471,11 @@ fn parse_operation_kind(value: &str) -> Option<OperationKind> {
         "group.create" => Op::GroupCreate,
         "group.delete" => Op::GroupDelete,
         "runtime.install" => Op::RuntimeInstall,
+        "container.start" => Op::ContainerStart,
+        "container.stop" => Op::ContainerStop,
+        "container.restart" => Op::ContainerRestart,
+        "container.remove" => Op::ContainerRemove,
+        "image.remove" => Op::ImageRemove,
         "audit.clear" => Op::AuditClear,
         _ => return None,
     })

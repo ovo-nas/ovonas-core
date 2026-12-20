@@ -46,6 +46,28 @@ pub fn router() -> Router<AppState> {
         .route("/apps/{id}/install", post(apps::install_app))
         .route("/runtime", get(runtime::get_runtime))
         .route("/runtime/containers", get(runtime::list_containers))
+        .route(
+            "/runtime/containers/{id}/logs",
+            get(runtime::container_logs),
+        )
+        .route(
+            "/runtime/containers/{id}/start",
+            post(runtime::start_container),
+        )
+        .route(
+            "/runtime/containers/{id}/stop",
+            post(runtime::stop_container),
+        )
+        .route(
+            "/runtime/containers/{id}/restart",
+            post(runtime::restart_container),
+        )
+        .route(
+            "/runtime/containers/{id}/remove",
+            post(runtime::remove_container),
+        )
+        .route("/runtime/images", get(runtime::list_images))
+        .route("/runtime/images/{id}/remove", post(runtime::remove_image))
         .route("/runtime/install", post(runtime::install_runtime))
         .route("/system/info", get(system::system_info))
         .route("/system/metrics", get(system::metrics))
@@ -178,6 +200,10 @@ pub(crate) fn rpc_result_kind(result: &ovonas_common::rpc::RpcResult) -> &'stati
         RpcResult::Nfs(_) => "nfs",
         RpcResult::RuntimeStatus(_) => "runtime_status",
         RpcResult::RuntimeContainers(_) => "runtime_containers",
+        RpcResult::RuntimeLogs(_) => "runtime_logs",
+        RpcResult::RuntimeAction(_) => "runtime_action",
+        RpcResult::RuntimeImages(_) => "runtime_images",
+        RpcResult::RuntimeImageAction(_) => "runtime_image_action",
         RpcResult::File(_) => "file",
         RpcResult::Denied(_) => "denied",
     }

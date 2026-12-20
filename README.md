@@ -4,7 +4,7 @@ ovoNAS Core：非特权 API 服务、会话与 RBAC、任务调度、文件与�
 
 ## 主要模块
 
-- `api/`：`/api/v1` handlers、DTO、OpenAPI；覆盖认证、设置引导、系统信息/指标/依赖、用户/组、存储池/设备/告警、文件/回收站、共享、任务、审计、应用/运行时。
+- `api/`：`/api/v1` handlers、DTO、OpenAPI；覆盖认证、设置引导、系统信息/指标/依赖、用户/组、存储池/设备/告警、文件/回收站、共享、任务、审计、应用/用户态 Podman 容器与镜像管理。
 - `session/`：Linux PAM 登录（经 Helper）、限流、会话 Cookie/CSRF、首次管理员引导。
 - `tasks/`：SQLite 持久化任务队列（并发 worker、目标互斥）；`StorageTaskRunner` 执行存储计划与后台文件复制/移动（跨池）；重启恢复 interrupted。
 - `storage/`：池记录仓储、计划编排、创建/导入/挂载/卸载/Scrub/在线扩容/销毁/擦除任务。
@@ -16,14 +16,15 @@ ovoNAS Core：非特权 API 服务、会话与 RBAC、任务调度、文件与�
 - `identity_sync.rs`：启动时用户映射对账；通过 Helper `chpasswd` 同步 Linux 账号密码。
 - `users.rs`：用户/组 CRUD、用户名与宿主 UID/GID 映射；首个管理员为受保护超级管理员（不可禁用、删除或降级）。
 - `storage_monitor.rs`：启动自动挂载上次在线且成员齐全的存储池；周期检测离线成员自动卸载与挂载状态校正。
-- `catalog.rs`：本地 Compose Catalog 与结构化 YAML 风险扫描；部署接口当前未启用。
+- `catalog.rs`：本地 Compose Catalog 与结构化 YAML 风险扫描（含 docker/podman socket 与敏感挂载预检）；部署接口当前未启用。
+- `api/runtime.rs`：当前登录用户映射的 rootless Podman 状态/容器/镜像；容器启停重启删除与镜像删除要求 `AppManage` 权限与绑定对象/动作的一次性票据（Core 侧超时 75s 覆盖 10s 优雅停止）。
 - `db.rs`：SQLite 迁移与升级前 `VACUUM INTO` 备份。
 
 ## 认证与授权
 
 - Web 登录：ovoNAS 用户名映射宿主机 Linux 账号，Helper PAM 校验密码；Core 不保存密码哈希；会话默认 8h 绝对/30min 空闲；CSRF 校验所有非 GET 请求。
 - 二次认证：密码只经 `VerifyPassword` 转发给 Helper，Core 不保存、不写日志。
-- 票据：计划摘要由 Core、Helper、Web 使用同一 `operation_digest`；Core 只能请 Helper 校验/消费。
+- 票据：计划摘要由 Core、Helper、Web 使用同一 `operation_digest`；Core 只能请 Helper 校验/消费。容器/镜像操作计划分别为 `{ action, container_id }` / `{ action, image_id }`。
 - 权限矩阵：`ovonas_common::auth::allows`；存储破坏操作仅 Administrator。
 
 ## 构建与测试
@@ -36,7 +37,7 @@ cargo test --all-targets
 
 ## 当前边界
 
-- 应用安装/更新/卸载与运行时自动安装接口返回明确错误（未启用）；只支持 Catalog 浏览、风险预审、Docker 只读状态/容器列表。
+- 应用安装/更新/卸载与运行时自动安装接口返回明确错误（未启用）；支持 Catalog 浏览、风险预审、当前用户 rootless Podman 状态/容器/日志/启停重启删除/镜像浏览删除。
 - 日志归档设置目前为前端本地设置，无后台归档任务。
 - WebDAV LOCK 为进程内锁；PROPPATCH 死属性已持久化。
 
