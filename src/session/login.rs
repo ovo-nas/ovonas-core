@@ -18,6 +18,7 @@ use crate::error::ApiError;
 struct Attempts {
     failures: u32,
     locked_until: Option<DateTime<Utc>>,
+    last_failure: Option<DateTime<Utc>>,
 }
 
 /// 一次失败后的状态，用于决定响应码与提示文案。
@@ -30,8 +31,8 @@ pub struct FailureOutcome {
 }
 
 /// 登录限速器。
-/// 内存中最多保留的失败用户名条目；防止随机用户名造成无界内存增长。
-const MAX_ENTRIES: usize = 2048;
+/// 只记录 Known 用户名的失败；触发清理时仅清理已过期条目，绝不淘汰活跃失败计数。
+const PRUNE_THRESHOLD: usize = 4096;
 
 #[derive(Debug)]
 pub struct LoginThrottle {
@@ -68,6 +69,7 @@ impl LoginThrottle {
                 // 锁定期已过，重新计数。
                 attempts.locked_until = None;
                 attempts.failures = 0;
+                attempts.last_failure = None;
                 Ok(())
             }
             None => Ok(()),
@@ -78,23 +80,28 @@ impl LoginThrottle {
     pub fn record_failure(&self, username: &str) -> FailureOutcome {
         let now = self.clock.now();
         let mut inner = self.lock();
-        let key = normalize(username);
-        if !inner.contains_key(&key) && inner.len() >= MAX_ENTRIES {
-            inner.retain(|_, attempts| attempts.locked_until.is_some_and(|until| until > now));
-            if inner.len() >= MAX_ENTRIES
-                && let Some(evict) = inner.keys().next().cloned()
-            {
-                inner.remove(&evict);
-            }
+        if inner.len() > PRUNE_THRESHOLD {
+            let lockout = self.lockout;
+            inner.retain(|_, attempts| attempts_is_active(attempts, now, lockout));
         }
+        let key = normalize(username);
         let attempts = inner.entry(key).or_default();
 
         if attempts.locked_until.is_some_and(|until| now >= until) {
             attempts.failures = 0;
             attempts.locked_until = None;
+            attempts.last_failure = None;
+        } else if attempts.locked_until.is_none()
+            && attempts
+                .last_failure
+                .is_some_and(|at| now - at > self.lockout)
+        {
+            // 超过锁定窗口的旧失败计数不再累计，避免长期残留。
+            attempts.failures = 0;
         }
 
         attempts.failures = attempts.failures.saturating_add(1);
+        attempts.last_failure = Some(now);
 
         if attempts.failures >= self.max_failures {
             let until = now + self.lockout;
@@ -117,14 +124,12 @@ impl LoginThrottle {
         self.lock().remove(&normalize(username));
     }
 
-    /// 清理已经解锁且无失败记录的条目，避免长期运行后内存缓慢增长。
+    /// 清理已经解锁或失败计数已过期的条目，避免长期运行后内存缓慢增长。
     pub fn prune(&self) {
         let now = self.clock.now();
+        let lockout = self.lockout;
         let mut inner = self.lock();
-        inner.retain(|_, attempts| match attempts.locked_until {
-            Some(until) => until > now,
-            None => attempts.failures > 0,
-        });
+        inner.retain(|_, attempts| attempts_is_active(attempts, now, lockout));
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Attempts>> {
@@ -132,6 +137,15 @@ impl LoginThrottle {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+fn attempts_is_active(attempts: &Attempts, now: DateTime<Utc>, lockout: chrono::Duration) -> bool {
+    match attempts.locked_until {
+        Some(until) => until > now,
+        None => {
+            attempts.failures > 0 && attempts.last_failure.is_some_and(|at| now - at <= lockout)
+        }
     }
 }
 
@@ -181,6 +195,21 @@ mod tests {
 
         clock.advance(chrono::Duration::minutes(16));
         throttle.check("alice").expect("锁定应已过期");
+    }
+
+    #[test]
+    fn flooding_other_usernames_does_not_clear_target_failures() {
+        let clock = Arc::new(ManualClock::default());
+        let throttle = LoginThrottle::new(clock, &config());
+        assert!(throttle.record_failure("alice").locked_until.is_none());
+        assert!(throttle.record_failure("alice").locked_until.is_none());
+        for index in 0..3000 {
+            let _ = throttle.record_failure(&format!("ghost-{index}"));
+        }
+        let outcome = throttle.record_failure("alice");
+        assert!(outcome.locked_until.is_some());
+        let error = throttle.check("alice").expect_err("应保持锁定");
+        assert_eq!(error.problem().code, codes::LOCKED);
     }
 
     #[test]

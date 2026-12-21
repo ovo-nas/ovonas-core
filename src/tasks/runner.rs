@@ -572,8 +572,9 @@ impl StorageTaskRunner {
         }
 
         if is_move {
+            // 移动成功后源路径进入回收站而不是永久删除，避免绕过 file.purge 二次认证。
             source_access
-                .move_cleanup(&source)
+                .trash(&source)
                 .await
                 .map_err(|error| error.into_problem())?;
         }

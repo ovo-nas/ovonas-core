@@ -916,6 +916,21 @@ pub async fn download_file(
             };
             let bytes = decode_file_chunk(&chunk.data).map_err(ApiError::from_problem)?;
             let next = offset + bytes.len() as u64;
+            if next < size && (chunk.eof || bytes.is_empty()) {
+                // 文件在下载期间被截断/替换：立即关闭会话并终止流，避免在同一 offset 空转。
+                let _ = helper
+                    .call(&Request::new(RpcRequest::FileReadClose(
+                        FileReadCloseParams {
+                            session_id: session_id.clone(),
+                            user_id,
+                        },
+                    )))
+                    .await;
+                return Err(ApiError::from_problem(Problem::new(
+                    codes::FILE_IO_ERROR,
+                    "文件在下载过程中被截断或修改",
+                )));
+            }
             Ok(Some((
                 axum::body::Bytes::from(bytes),
                 (helper, session_id, size, user_id, next),

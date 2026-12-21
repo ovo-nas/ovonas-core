@@ -159,7 +159,8 @@ pub async fn login(
     let Some(user) = found else {
         let _ = crate::linux_auth::authenticate(&state, &username, &payload.password).await;
         record_login_failure(&state, &username, "用户不存在").await;
-        return Err(invalid_credentials(&state, &username));
+        // 不存在的用户名不进入按账号的失败计数表，避免用随机用户名挤占/冲掉真实账号计数。
+        return Err(invalid_credentials_untracked());
     };
 
     match crate::linux_auth::authenticate(&state, &username, &payload.password).await {
@@ -416,6 +417,10 @@ async fn audit_reauth(
 }
 
 /// 失败响应：触发锁定时返回 423，否则 401。
+fn invalid_credentials_untracked() -> ApiError {
+    ApiError::from_problem(Problem::new(codes::UNAUTHENTICATED, "用户名或密码错误"))
+}
+
 fn invalid_credentials(state: &AppState, username: &str) -> ApiError {
     let outcome = state.throttle.record_failure(username);
     if let Some(until) = outcome.locked_until {

@@ -152,7 +152,7 @@ impl Authenticator for FtpAuth {
                 let secret = ovonas_common::secret::SecretString::new(password);
                 let _ = crate::linux_auth::authenticate(&self.state, username, &secret).await;
             }
-            self.state.throttle.record_failure(username);
+            // 不存在的用户名不写入按账号限流表，避免随机用户名挤占真实账号计数。
             audit_auth(&self.state, username, AuditOutcome::Failure).await;
             return Err(AuthenticationError::BadUser);
         };

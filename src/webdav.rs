@@ -275,7 +275,7 @@ async fn authenticate(
     let Some(user) = user else {
         let secret = SecretString::new(password.to_owned());
         let _ = crate::linux_auth::authenticate(state, username, &secret).await;
-        state.throttle.record_failure(username);
+        // 不存在的用户名不写入按账号限流表，避免随机用户名挤占真实账号计数。
         audit_auth(state, username, AuditOutcome::Failure).await;
         return Err(());
     };
