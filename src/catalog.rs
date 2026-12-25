@@ -491,6 +491,51 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_app_ids_are_all_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for folder in ["a", "b"] {
+            let app_dir = dir.path().join(folder);
+            std::fs::create_dir_all(&app_dir).expect("dir");
+            std::fs::write(
+                app_dir.join("app.yaml"),
+                "schema_version: 1
+id: shadow
+name: Shadow
+",
+            )
+            .expect("manifest");
+            std::fs::write(app_dir.join("compose.yaml"), "services: {}\n").expect("compose");
+        }
+        let ok_dir = dir.path().join("ok");
+        std::fs::create_dir_all(&ok_dir).expect("dir");
+        std::fs::write(
+            ok_dir.join("app.yaml"),
+            "schema_version: 1
+id: ok
+name: OK
+",
+        )
+        .expect("manifest");
+        std::fs::write(ok_dir.join("compose.yaml"), "services: {}\n").expect("compose");
+        let apps = load_all(dir.path());
+        let ids: Vec<&str> = apps.iter().map(|app| app.manifest.id.as_str()).collect();
+        assert_eq!(ids, vec!["ok"]);
+    }
+
+    #[test]
+    fn read_under_enforces_size_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("small.yaml"), "abc").expect("small");
+        assert_eq!(
+            read_under(dir.path(), "small.yaml", 4).as_deref(),
+            Some("abc")
+        );
+        assert!(read_under(dir.path(), "small.yaml", 2).is_none());
+        std::fs::write(dir.path().join("big.yaml"), vec![b'x'; 100]).expect("big");
+        assert!(read_under(dir.path(), "big.yaml", 99).is_none());
+    }
+
+    #[test]
     fn validates_ids() {
         assert!(safe_id("jellyfin"));
         assert!(safe_id("my-app_1"));
