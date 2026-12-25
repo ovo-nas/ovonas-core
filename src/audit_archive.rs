@@ -859,6 +859,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_task_removes_unregistered_orphan_archive_files() {
+        let (dir, pool) = temp_pool().await;
+        let backup_dir = dir.path().join("backups");
+        let archive_dir = backup_dir.join("audit");
+        prepare_archive_dir(&archive_dir).expect("prepare dir");
+        let orphan = archive_dir.join("audit-orphan.jsonl");
+        std::fs::write(&orphan, "{\"old\":true}\n").expect("orphan");
+        let log = crate::audit::AuditLog::new(pool.clone());
+        let mut old = AuditEvent::new(AuditSource::Core, Actor::system(), "test.old");
+        old.at = Utc::now() - ChronoDuration::days(40);
+        log.record(&old).await.expect("record old");
+        let task = Task::new(
+            TASK_KIND,
+            serde_json::to_value(ArchiveTaskPayload::system("age", Utc::now().to_rfc3339()))
+                .expect("payload"),
+        );
+        let result = run_task(&pool, &backup_dir, &task)
+            .await
+            .expect("archive")
+            .expect("result");
+        assert_eq!(result["rows"], 1);
+        assert!(!orphan.exists(), "孤儿归档文件应被清理");
+        let names: Vec<_> = std::fs::read_dir(&archive_dir)
+            .expect("dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 1);
+        assert!(names[0].starts_with("audit-") && names[0].ends_with(".jsonl"));
+    }
+
+    #[tokio::test]
     async fn manual_archive_with_no_events_is_noop() {
         let (dir, pool) = temp_pool().await;
         let task = Task::new(
