@@ -9,6 +9,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,11 +40,16 @@ pub const OPERATOR_PASSWORD: &str = "operator-password";
 struct MockHelper {
     credentials: Arc<Mutex<HashMap<String, String>>>,
     identities: Arc<Mutex<HashMap<i64, String>>>,
+    ticket_consume_enabled: Arc<AtomicBool>,
 }
 
 impl MockHelper {
     fn new() -> Self {
         Self::default()
+    }
+
+    fn enable_ticket_consume(&self) {
+        self.ticket_consume_enabled.store(true, Ordering::Relaxed);
     }
 
     fn seed_credentials<I>(&self, entries: I)
@@ -73,10 +79,12 @@ impl MockHelper {
     async fn spawn(self, socket_path: std::path::PathBuf) {
         let creds = Arc::clone(&self.credentials);
         let ids = Arc::clone(&self.identities);
+        let ticket_consume_enabled = Arc::clone(&self.ticket_consume_enabled);
         tokio::spawn(async move {
             let handler = move |request: RpcRequestEnvelope| {
                 let creds = Arc::clone(&creds);
                 let ids = Arc::clone(&ids);
+                let ticket_consume_enabled = Arc::clone(&ticket_consume_enabled);
                 async move {
                     let id = request.id();
                     match request.body {
@@ -209,6 +217,22 @@ impl MockHelper {
                             id,
                             RpcResult::Identity(IdentityOperationResult::Listing(Vec::new())),
                         ),
+                        RpcRequest::ConsumeTicket(params) if ticket_consume_enabled.load(Ordering::Relaxed) => {
+                            let now = chrono::Utc::now();
+                            ovonas_common::rpc::Response::ok(
+                                id,
+                                RpcResult::TicketAccepted(ovonas_common::rpc::TicketAccepted {
+                                    ticket: ovonas_common::rpc::Ticket {
+                                        op: params.op,
+                                        target: params.target,
+                                        operation_digest: params.operation_digest,
+                                        nonce: ovonas_common::ids::TicketId::new(),
+                                        issued_at: now,
+                                        expires_at: now + chrono::Duration::seconds(120),
+                                    },
+                                }),
+                            )
+                        }
                         _ => ovonas_common::rpc::Response::denied(
                             id,
                             Problem::new(codes::UNAVAILABLE, "测试 Mock Helper 不支持此方法"),
@@ -273,6 +297,7 @@ pub struct TestApp {
     pub clock: Arc<ManualClock>,
     pub router: Router,
     dir: tempfile::TempDir,
+    ticket_consume: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for TestApp {
@@ -290,6 +315,8 @@ impl TestApp {
         config.database.backup_dir = dir.path().join("backups");
         config.web.dist_dir = dir.path().join("web");
         config.web.allow_local_settings_fallback = true;
+        config.apps.catalog_dir = dir.path().join("catalog");
+        std::fs::create_dir_all(&config.apps.catalog_dir).expect("创建测试 Catalog 目录");
         config.helper.socket = dir.path().join("helper.sock");
         config.helper.timeout_ms = 200;
         let euid = MockHelper::allowed_uid();
@@ -297,6 +324,7 @@ impl TestApp {
         config.helper.allow_non_root = euid != 0;
 
         let mock = MockHelper::new();
+        let ticket_consume = Arc::clone(&mock.ticket_consume_enabled);
         mock.seed_credentials([
             ("admin", ADMIN_PASSWORD),
             ("viewer", VIEWER_PASSWORD),
@@ -330,9 +358,14 @@ impl TestApp {
             clock,
             router,
             dir,
+            ticket_consume,
         };
         app.seed().await;
         app
+    }
+
+    pub fn enable_ticket_consume(&self) {
+        self.ticket_consume.store(true, Ordering::Relaxed);
     }
 
     async fn seed(&self) {
@@ -435,6 +468,20 @@ impl TestApp {
         cookie: Option<&str>,
         csrf: Option<&str>,
     ) -> TestResponse {
+        self.request_json_with_headers(method, path, body, cookie, csrf, &[])
+            .await
+    }
+
+    /// 同上，并附带额外请求头（例如一次性票据）。
+    pub async fn request_json_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        body: Value,
+        cookie: Option<&str>,
+        csrf: Option<&str>,
+        extra: &[(&str, &str)],
+    ) -> TestResponse {
         let payload = serde_json::to_vec(&body).expect("序列化请求体");
         let mut builder = Request::builder()
             .method(method)
@@ -445,6 +492,9 @@ impl TestApp {
         }
         if let Some(csrf) = csrf {
             builder = builder.header("x-csrf-token", csrf);
+        }
+        for (name, value) in extra {
+            builder = builder.header(*name, *value);
         }
         let request = builder.body(Body::from(payload)).expect("构造 JSON 请求");
         self.send(request).await
