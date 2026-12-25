@@ -621,6 +621,15 @@ impl StorageTaskRunner {
         update: bool,
     ) -> Result<Option<Value>, Problem> {
         let payload: AppDeployTaskPayload = decode(task)?;
+        let owner = task
+            .owner
+            .ok_or_else(|| Problem::new(codes::VALIDATION, "应用任务缺少所有者"))?;
+        if owner.get() != payload.user_id {
+            return Err(Problem::new(
+                codes::VALIDATION,
+                "应用任务载荷身份与任务所有者不一致",
+            ));
+        }
         let expected_project = app_project_name(&payload.app_id)
             .ok_or_else(|| Problem::new(codes::VALIDATION, "应用 ID 不合法"))?;
         if payload.project != expected_project {
@@ -723,6 +732,15 @@ impl StorageTaskRunner {
         token: &TicketToken,
     ) -> Result<Option<Value>, Problem> {
         let payload: AppUninstallTaskPayload = decode(task)?;
+        let owner = task
+            .owner
+            .ok_or_else(|| Problem::new(codes::VALIDATION, "应用任务缺少所有者"))?;
+        if owner.get() != payload.user_id {
+            return Err(Problem::new(
+                codes::VALIDATION,
+                "应用任务载荷身份与任务所有者不一致",
+            ));
+        }
         let expected_project = app_project_name(&payload.app_id)
             .ok_or_else(|| Problem::new(codes::VALIDATION, "应用 ID 不合法"))?;
         if payload.project != expected_project {

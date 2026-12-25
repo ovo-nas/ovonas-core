@@ -6,10 +6,12 @@
 //!
 //! 解析失败的应用**只跳过自己**，不影响其它应用（ADR-0014）。
 
+use std::collections::HashSet;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use ovonas_common::app::{app_project_name, sha256_hex};
+use ovonas_common::app::{COMPOSE_MAX_BYTES, app_project_name, sha256_hex};
 use serde::{Deserialize, Serialize};
 
 use crate::app::AppState;
@@ -151,7 +153,7 @@ fn scan_dir(root: &Path, depth: usize, out: &mut Vec<LoadedApp>) {
         if file_type.is_dir() {
             let manifest_path = path.join("app.yaml");
             let manifest_is_file = std::fs::symlink_metadata(&manifest_path)
-                .map(|meta| meta.file_type().is_file())
+                .map(|meta| meta.file_type().is_file() && meta.len() <= 65_536)
                 .unwrap_or(false);
             if manifest_is_file {
                 if let Ok(text) = std::fs::read_to_string(&manifest_path)
@@ -196,7 +198,8 @@ fn safe_join(base: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// 读取 app 目录下的文件，并确保 canonical 路径仍在 app 目录内（防符号链接逃逸）。
-fn read_under(base: &Path, name: &str) -> Option<String> {
+/// 读取大小限制为 `limit` 字节（含 1 字节哨兵，超限直接拒绝）。
+fn read_under(base: &Path, name: &str, limit: usize) -> Option<String> {
     let name = Path::new(name);
     if name.is_absolute() || name.components().count() != 1 {
         return None;
@@ -206,29 +209,57 @@ fn read_under(base: &Path, name: &str) -> Option<String> {
     if !target.starts_with(&base) {
         return None;
     }
-    std::fs::read_to_string(target).ok()
+    let file = std::fs::File::open(target).ok()?;
+    let metadata = file.metadata().ok()?;
+    if metadata.len() > limit as u64 {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(limit as u64 + 1).read_to_string(&mut text).ok()?;
+    if text.len() > limit {
+        return None;
+    }
+    Some(text)
+}
+
+fn read_compose(loaded: &LoadedApp) -> Option<String> {
+    loaded
+        .compose_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| read_under(&loaded.dir, name, COMPOSE_MAX_BYTES))
 }
 
 fn load_all(catalog_dir: &Path) -> Vec<LoadedApp> {
     let mut apps = Vec::new();
     scan_dir(catalog_dir, 0, &mut apps);
     apps.sort_by(|left, right| left.manifest.id.cmp(&right.manifest.id));
-    apps.dedup_by(|left, right| left.manifest.id == right.manifest.id);
+    // 重复 ID 不允许按目录顺序随机选一个（防影子应用），冲突条目全部忽略。
+    let mut seen = HashSet::new();
+    let mut duplicates = HashSet::new();
+    for app in &apps {
+        if !seen.insert(app.manifest.id.clone()) {
+            duplicates.insert(app.manifest.id.clone());
+        }
+    }
+    if !duplicates.is_empty() {
+        tracing::warn!(?duplicates, "Catalog 存在重复应用 ID，已忽略这些条目");
+        apps.retain(|app| !duplicates.contains(&app.manifest.id));
+    }
     apps
 }
 
-fn to_view(loaded: &LoadedApp, installed: Option<&InstalledApp>) -> CatalogApp {
+fn to_view(
+    loaded: &LoadedApp,
+    installed: Option<&InstalledApp>,
+    compose: Option<&str>,
+) -> CatalogApp {
     let manifest = &loaded.manifest;
     let updated_at = std::fs::metadata(loaded.dir.join("app.yaml"))
         .and_then(|meta| meta.modified())
         .ok()
         .map(|time| DateTime::<Utc>::from(time).to_rfc3339());
-    let compose_sha256 = loaded
-        .compose_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| read_under(&loaded.dir, name))
-        .map(|text| sha256_hex(&text));
+    let compose_sha256 = compose.map(sha256_hex);
     CatalogApp {
         id: manifest.id.clone(),
         name: manifest.name.clone(),
@@ -261,7 +292,8 @@ pub fn list(state: &AppState, installed: &[InstalledApp]) -> Vec<CatalogApp> {
             let record = installed
                 .iter()
                 .find(|item| item.app_id == loaded.manifest.id);
-            to_view(loaded, record)
+            let compose = read_compose(loaded);
+            to_view(loaded, record, compose.as_deref())
         })
         .collect()
 }
@@ -281,15 +313,11 @@ pub fn get(
                 state.config.apps.catalog_dir.display()
             ))
         })?;
-    let compose = loaded
-        .compose_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| read_under(&loaded.dir, name));
-    let readme = read_under(&loaded.dir, "README.md");
+    let compose = read_compose(&loaded);
+    let readme = read_under(&loaded.dir, "README.md", 262_144);
     let risks = compose.as_deref().map(scan_risks).unwrap_or_default();
     Ok(AppDetail {
-        app: to_view(&loaded, installed),
+        app: to_view(&loaded, installed, compose.as_deref()),
         compose,
         readme,
         env: None,
