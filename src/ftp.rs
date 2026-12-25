@@ -230,7 +230,7 @@ async fn load_share(state: &AppState, name: &str) -> Result<ShareRecord, FtpErro
 
 async fn can_access(state: &AppState, share: &ShareRecord, user_id: i64) -> bool {
     if share.allowed_users.is_empty() && share.allowed_groups.is_empty() {
-        return true;
+        return false;
     }
     if share.allowed_users.contains(&user_id) {
         return true;

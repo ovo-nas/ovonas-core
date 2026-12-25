@@ -311,7 +311,7 @@ async fn find_share(state: &AppState, name: &str) -> Result<ShareRecord, StatusC
 
 async fn allowed(state: &AppState, share: &ShareRecord, user_id: i64) -> bool {
     if share.allowed_users.is_empty() && share.allowed_groups.is_empty() {
-        return true;
+        return false;
     }
     if share.allowed_users.contains(&user_id) {
         return true;

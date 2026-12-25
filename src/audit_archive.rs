@@ -326,15 +326,23 @@ async fn count_events_to(pool: &SqlitePool, cutoff: &str) -> Result<i64, Problem
 
 async fn estimate_table_bytes(pool: &SqlitePool) -> Result<i64, Problem> {
     sqlx::query_scalar(
-        "SELECT COALESCE(SUM(LENGTH(COALESCE(detail, '')) + LENGTH(action) \
-         + LENGTH(COALESCE(target, '')) + 128), 0) FROM audit_events",
+        "SELECT COALESCE(SUM( \
+            LENGTH(id) + LENGTH(at) + LENGTH(source) + LENGTH(actor_kind) \
+            + LENGTH(actor_name) + LENGTH(action) + LENGTH(outcome) \
+            + LENGTH(COALESCE(actor_uid, '')) + LENGTH(COALESCE(target, '')) \
+            + LENGTH(COALESCE(request_id, '')) + LENGTH(COALESCE(detail, '')) + 96 \
+         ), 0) FROM audit_events",
     )
     .fetch_one(pool)
     .await
     .map_err(db_problem)
 }
 
-async fn size_cutoff(pool: &SqlitePool) -> Result<Option<String>, Problem> {
+async fn size_cutoff(
+    pool: &SqlitePool,
+    total_bytes: i64,
+    threshold: i64,
+) -> Result<Option<String>, Problem> {
     let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events")
         .fetch_one(pool)
         .await
@@ -342,8 +350,12 @@ async fn size_cutoff(pool: &SqlitePool) -> Result<Option<String>, Problem> {
     if total == 0 {
         return Ok(None);
     }
-    // 归档大致最旧的一半，使表体积回到阈值以下并留出余量。
-    let offset = (total / 2).max(1).min(total - 1);
+    // 按“超出阈值的量 + 25% 余量”估算需要归档的最旧行数，而不是固定砍一半。
+    let average = (total_bytes / total).max(1);
+    let excess = (total_bytes - threshold).max(1);
+    let target = excess.saturating_add(threshold / 4);
+    let count_needed = ((target + average - 1) / average).max(1);
+    let offset = (count_needed - 1).clamp(0, total - 1);
     let cutoff: Option<String> =
         sqlx::query_scalar("SELECT at FROM audit_events ORDER BY at ASC, id ASC LIMIT 1 OFFSET ?1")
             .bind(offset)
@@ -369,8 +381,9 @@ pub async fn maybe_enqueue_auto(state: &AppState) -> Result<Option<String>, Prob
     }
     if cutoff.is_none() && policy.by_size {
         let threshold = policy.size_threshold_mb.saturating_mul(1024 * 1024);
-        if estimate_table_bytes(&state.db).await? >= threshold
-            && let Some(size_cutoff) = size_cutoff(&state.db).await?
+        let total_bytes = estimate_table_bytes(&state.db).await?;
+        if total_bytes >= threshold
+            && let Some(size_cutoff) = size_cutoff(&state.db, total_bytes, threshold).await?
         {
             cutoff = Some((size_cutoff, "size"));
         }
@@ -450,6 +463,8 @@ pub async fn run_task(
     let mut from_at: Option<String> = None;
     let mut cursor_at: Option<String> = None;
     let mut cursor_id: Option<String> = None;
+    let mut exported_ids: Vec<String> = Vec::new();
+    let mut read_tx = pool.begin().await.map_err(db_problem)?;
 
     let write_result: Result<(), Problem> = async {
         loop {
@@ -464,7 +479,7 @@ pub async fn run_task(
                 .bind(at)
                 .bind(id)
                 .bind(BATCH_SIZE)
-                .fetch_all(pool)
+                .fetch_all(&mut *read_tx)
                 .await
                 .map_err(db_problem)?,
                 _ => sqlx::query(
@@ -474,7 +489,7 @@ pub async fn run_task(
                 )
                 .bind(&payload.cutoff)
                 .bind(BATCH_SIZE)
-                .fetch_all(pool)
+                .fetch_all(&mut *read_tx)
                 .await
                 .map_err(db_problem)?,
             };
@@ -501,6 +516,7 @@ pub async fn run_task(
                 }
                 cursor_at = Some(event.at.to_rfc3339());
                 cursor_id = Some(event.id.to_string());
+                exported_ids.push(event.id.to_string());
             }
         }
         file.sync_all().map_err(|error| {
@@ -509,11 +525,13 @@ pub async fn run_task(
         Ok(())
     }
     .await;
-    drop(file);
     if let Err(problem) = write_result {
+        let _ = read_tx.rollback().await;
         let _ = std::fs::remove_file(&path);
         return Err(problem);
     }
+    read_tx.commit().await.map_err(db_problem)?;
+    drop(file);
     if rows_total == 0 {
         let _ = std::fs::remove_file(&path);
         return Ok(Some(json!({ "rows": 0, "trigger": payload.trigger })));
@@ -530,32 +548,31 @@ pub async fn run_task(
     let now = Utc::now().to_rfc3339();
     let archive_id = Uuid::new_v4().to_string();
     let mut tx = pool.begin().await.map_err(db_problem)?;
-    let current = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM audit_events WHERE at <= ?1")
-        .bind(&payload.cutoff)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_problem)?;
-    if current != total {
+    // 只删除本次快照中实际导出的 id，避免并发插入/清理导致误删未归档事件。
+    let mut removed: i64 = 0;
+    for chunk in exported_ids.chunks(400) {
+        let placeholders = (0..chunk.len())
+            .map(|index| format!("?{}", index + 1))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("DELETE FROM audit_events WHERE id IN ({placeholders})");
+        let mut query = sqlx::query(&sql);
+        for id in chunk {
+            query = query.bind(id);
+        }
+        removed += query
+            .execute(&mut *tx)
+            .await
+            .map_err(db_problem)?
+            .rows_affected() as i64;
+    }
+    if removed > rows_total {
         let _ = tx.rollback().await;
         let _ = std::fs::remove_file(&path);
         return Err(Problem::new(
             codes::CONFLICT,
-            "审计日志在归档期间发生变化，请重试",
+            "审计归档删除数量异常，已回滚",
         ));
-    }
-    let removed = sqlx::query("DELETE FROM audit_events WHERE at <= ?1")
-        .bind(&payload.cutoff)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_problem)?
-        .rows_affected() as i64;
-    if removed != rows_total {
-        let _ = tx.rollback().await;
-        let _ = std::fs::remove_file(&path);
-        return Err(
-            Problem::new(codes::CONFLICT, "审计归档行数与删除行数不一致，已回滚")
-                .with_detail(format!("exported={rows_total} deleted={removed}")),
-        );
     }
     sqlx::query(
         "INSERT INTO audit_archives \
@@ -585,6 +602,9 @@ pub async fn run_task(
     if let Err(error) = prune_archives(pool, &archive_dir, policy.keep_archives).await {
         tracing::warn!(%error, "清理旧审计归档失败");
     }
+    if let Err(error) = prune_orphan_files(pool, &archive_dir).await {
+        tracing::warn!(%error, "清理孤儿审计归档文件失败");
+    }
 
     let audit_event = AuditEvent::new(AuditSource::Core, payload.actor(), "audit.archive")
         .with_target(TASK_TARGET)
@@ -612,25 +632,51 @@ pub async fn run_task(
 }
 
 fn prepare_archive_dir(dir: &Path) -> Result<(), Problem> {
-    match std::fs::symlink_metadata(dir) {
+    if let Some(parent) = dir.parent() {
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(
+                        Problem::new(codes::INTERNAL, "审计归档上级目录必须是普通目录")
+                            .with_detail(parent.display().to_string()),
+                    );
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    Problem::new(codes::INTERNAL, "创建审计归档上级目录失败")
+                        .with_detail(error.to_string())
+                })?;
+            }
+            Err(error) => {
+                return Err(Problem::new(codes::INTERNAL, "读取审计归档上级目录失败")
+                    .with_detail(error.to_string()));
+            }
+        }
+    }
+    let created = match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                 return Err(Problem::new(codes::INTERNAL, "审计归档目录必须是普通目录"));
             }
+            false
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(dir).map_err(|error| {
+            std::fs::create_dir(dir).map_err(|error| {
                 Problem::new(codes::INTERNAL, "创建审计归档目录失败").with_detail(error.to_string())
             })?;
+            true
         }
         Err(error) => {
             return Err(Problem::new(codes::INTERNAL, "读取审计归档目录失败")
                 .with_detail(error.to_string()));
         }
+    };
+    if created {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|error| {
+            Problem::new(codes::INTERNAL, "设置审计归档目录权限失败").with_detail(error.to_string())
+        })?;
     }
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|error| {
-        Problem::new(codes::INTERNAL, "设置审计归档目录权限失败").with_detail(error.to_string())
-    })?;
     Ok(())
 }
 
@@ -673,6 +719,39 @@ async fn prune_archives(pool: &SqlitePool, archive_dir: &Path, keep: i64) -> Res
             .execute(pool)
             .await
             .map_err(db_problem)?;
+    }
+    Ok(())
+}
+
+async fn prune_orphan_files(pool: &SqlitePool, archive_dir: &Path) -> Result<(), Problem> {
+    let known: std::collections::HashSet<String> =
+        sqlx::query_scalar::<_, String>("SELECT file_name FROM audit_archives")
+            .fetch_all(pool)
+            .await
+            .map_err(db_problem)?
+            .into_iter()
+            .collect();
+    let entries = match std::fs::read_dir(archive_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(Problem::new(codes::INTERNAL, "读取审计归档目录失败")
+                .with_detail(error.to_string()));
+        }
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("audit-") && name.ends_with(".jsonl") && !known.contains(&name) {
+            if let Err(error) = std::fs::remove_file(entry.path()) {
+                tracing::warn!(file = %name, %error, "删除孤儿审计归档文件失败");
+            }
+        }
     }
     Ok(())
 }

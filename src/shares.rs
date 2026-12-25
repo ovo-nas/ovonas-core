@@ -244,6 +244,29 @@ fn validate_nfs_policy(
     Ok(())
 }
 
+/// WebDAV / FTP / SMB 的 ACL 策略：未选择用户/组时，只有 SMB 明确允许 guest
+/// 才可创建；其余协议要求至少一个允许用户或组，避免“空 ACL 被误当作全员可访问”。
+fn validate_acl_policy(
+    protocol: ShareProtocol,
+    guest_ok: bool,
+    allowed_users: &[i64],
+    allowed_groups: &[i64],
+) -> Result<(), ApiError> {
+    if allowed_users.is_empty() && allowed_groups.is_empty() {
+        match protocol {
+            ShareProtocol::Nfs => {}
+            ShareProtocol::Smb if guest_ok => {}
+            ShareProtocol::Smb | ShareProtocol::Webdav | ShareProtocol::Ftp => {
+                return Err(ApiError::validation(
+                    "请选择允许的用户或用户组（仅 SMB 可改为明确允许 guest）",
+                    "allowed_users/allowed_groups",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 列出共享；`protocol` 可选过滤。
 pub async fn list(
     pool: &SqlitePool,
@@ -289,6 +312,12 @@ pub async fn create(pool: &SqlitePool, new: NewShare) -> Result<ShareRecord, Api
         &new.allowed_users,
         &new.allowed_groups,
         &new.nfs_clients,
+    )?;
+    validate_acl_policy(
+        new.protocol,
+        new.guest_ok,
+        &new.allowed_users,
+        &new.allowed_groups,
     )?;
     let stored_nfs_clients = if new.protocol == ShareProtocol::Nfs {
         validate_nfs_clients(&new.nfs_clients)?
@@ -342,11 +371,18 @@ pub async fn update(
         .as_deref()
         .unwrap_or(&current.allowed_groups);
     let effective_clients = patch.nfs_clients.as_deref().unwrap_or(&current.nfs_clients);
+    let effective_guest = patch.guest_ok.unwrap_or(current.guest_ok);
     validate_nfs_policy(
         current.protocol,
         effective_users,
         effective_groups,
         effective_clients,
+    )?;
+    validate_acl_policy(
+        current.protocol,
+        effective_guest,
+        effective_users,
+        effective_groups,
     )?;
     let mut tx = pool.begin().await.map_err(ApiError::from)?;
     let now = Utc::now().to_rfc3339();

@@ -37,7 +37,8 @@ async fn administrator_can_crud_shares() {
                 "protocol": "webdav",
                 "pool_id": pool,
                 "path": "movies",
-                "read_only": true
+                "read_only": true,
+                "allowed_users": [1]
             }),
             Some(&cookie),
             Some(&csrf),
@@ -129,6 +130,22 @@ async fn share_validation_and_rbac() {
         )
         .await;
     assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+
+    let empty_acl = app
+        .post_json(
+            "/api/v1/shares",
+            json!({
+                "name": "emptyacl",
+                "protocol": "webdav",
+                "pool_id": pool,
+                "path": "movies"
+            }),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+    assert_eq!(empty_acl.status, StatusCode::BAD_REQUEST);
+    assert_eq!(empty_acl.code(), codes::VALIDATION);
 
     let viewer = app.login("viewer", common::VIEWER_PASSWORD).await;
     let denied = app.get_with("/api/v1/shares", Some(&viewer.0), &[]).await;

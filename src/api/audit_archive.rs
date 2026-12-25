@@ -1,7 +1,8 @@
 //! `/api/v1/audit/archive/*`：审计归档策略、历史与手动触发。
 //!
-//! 修改策略与手动触发都需要 Administrator 和 `audit.archive` 二次认证票据；
-//! 归档文件固定在 Core 自己的数据库备份目录下，避免任意宿主机路径输入。
+//! 修改策略与手动触发都需要 `ConfigEdit`（当前角色模型下仅 Administrator）
+//! 和 `audit.archive` 二次认证票据；归档文件固定在 Core 自己的数据库备份目录下，
+//! 避免任意宿主机路径输入。
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -55,18 +56,24 @@ pub async fn list_archives(
     Query(query): Query<UpdatesQuery>,
 ) -> Result<Json<ArchiveList>, ApiError> {
     auth.require(Permission::AuditView)?;
-    let list = list_archive_records(
-        &state.db,
-        query.limit.unwrap_or(50),
-        query.offset.unwrap_or(0),
-    )
-    .await
-    .map_err(ApiError::from)?;
+    let limit = query.limit.unwrap_or(50);
+    let offset = query.offset.unwrap_or(0);
+    if !(1..=200).contains(&limit) {
+        return Err(ApiError::validation(
+            "limit 超出范围",
+            "允许 1–200；未提供时默认 50",
+        ));
+    }
+    if offset < 0 {
+        return Err(ApiError::validation(
+            "offset 不能为负数",
+            offset.to_string(),
+        ));
+    }
+    let list = list_archive_records(&state.db, limit, offset)
+        .await
+        .map_err(ApiError::from)?;
     Ok(Json(list))
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_size_threshold_mb() -> i64 {
@@ -83,13 +90,11 @@ fn default_keep_archives() -> i64 {
 
 #[derive(Debug, Deserialize)]
 pub struct UpdatePolicyBody {
-    #[serde(default)]
+    /// 全量替换：三个开关必须显式提供，避免漏字段静默关闭/开启策略。
     pub enabled: bool,
-    #[serde(default = "default_true")]
     pub by_size: bool,
     #[serde(default = "default_size_threshold_mb")]
     pub size_threshold_mb: i64,
-    #[serde(default)]
     pub by_age: bool,
     #[serde(default = "default_age_threshold_days")]
     pub age_threshold_days: i64,
@@ -253,6 +258,18 @@ pub async fn run_archive(
 ) -> Result<(StatusCode, Json<TaskAccepted>), ApiError> {
     auth.require(Permission::ConfigEdit)?;
     let body = payload.map(|Json(value)| value).unwrap_or_default();
+    // 先检查同目标活跃任务，避免消费票据后才返回 target 冲突。
+    if state
+        .tasks
+        .active_task_for_target(TASK_TARGET)
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::conflict(
+            "已有归档任务进行中",
+            "等待当前归档任务结束后再重试；本次未消费重新认证票据",
+        ));
+    }
     authorize(
         &state,
         &headers,
