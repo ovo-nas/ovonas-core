@@ -95,14 +95,16 @@ fn ensure_pool_mounted(pool: &crate::storage::PoolRecord) -> Result<(), ApiError
 async fn load_identity(state: &AppState, auth: &AuthUser) -> Result<FileIdentity, ApiError> {
     use sqlx::Row;
 
-    let row = sqlx::query("SELECT host_uid, host_gid FROM users WHERE id = ?1 AND disabled = 0")
-        .bind(auth.session.user.id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::from_problem(Problem::new(codes::FORBIDDEN, "账号已停用")))?;
+    let row =
+        sqlx::query("SELECT host_uid, host_gid, uuid FROM users WHERE id = ?1 AND disabled = 0")
+            .bind(auth.session.user.id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::from_problem(Problem::new(codes::FORBIDDEN, "账号已停用")))?;
 
     let host_uid: Option<i64> = row.try_get("host_uid").map_err(ApiError::from)?;
+    let user_uuid: Option<String> = row.try_get("uuid").map_err(ApiError::from)?;
     let host_gid: Option<i64> = row.try_get("host_gid").map_err(ApiError::from)?;
     let (Some(uid), Some(gid)) = (host_uid, host_gid) else {
         return Err(ApiError::from_problem(
@@ -144,6 +146,7 @@ async fn load_identity(state: &AppState, auth: &AuthUser) -> Result<FileIdentity
             .filter_map(|value| u32::try_from(value).ok())
             .collect(),
         username: Some(auth.session.user.username.clone()),
+        user_uuid,
     })
 }
 

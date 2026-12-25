@@ -30,7 +30,7 @@ const DISPLAY_NAME_MAX: usize = 64;
 /// 组名最大长度。
 const GROUP_NAME_MAX: usize = 32;
 
-const COLUMNS: &str = "id, username, display_name, role, host_uid, host_gid, disabled, is_super_admin, created_at, updated_at";
+const COLUMNS: &str = "id, username, display_name, role, host_uid, host_gid, uuid, disabled, is_super_admin, created_at, updated_at";
 
 /// 数据库中的用户记录（密码由映射的宿主机 Linux 账号管理，不在 Core 保存）。
 #[derive(Debug, Clone)]
@@ -41,6 +41,8 @@ pub struct UserRecord {
     pub role: Role,
     pub host_uid: Option<u32>,
     pub host_gid: Option<u32>,
+    /// 稳定用户 UUID，用于存储池内个人目录隔离。
+    pub uuid: String,
     pub disabled: bool,
     pub is_super_admin: bool,
     pub created_at: DateTime<Utc>,
@@ -257,16 +259,18 @@ pub async fn create(pool: &SqlitePool, new: NewUser) -> Result<UserRecord, ApiEr
     };
 
     let now = Utc::now().to_rfc3339();
+    let user_uuid = uuid::Uuid::new_v4().to_string();
     let result = sqlx::query(
         "INSERT INTO users \
-         (username, display_name, role, host_uid, host_gid, disabled, is_super_admin, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8) RETURNING id",
+         (username, display_name, role, host_uid, host_gid, uuid, disabled, is_super_admin, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9) RETURNING id",
     )
     .bind(&new.username)
     .bind(new.display_name.as_deref().filter(|value| !value.trim().is_empty()))
     .bind(new.role.as_str())
     .bind(i64::from(host_uid))
     .bind(i64::from(host_gid))
+    .bind(&user_uuid)
     .bind(i64::from(new.disabled))
     .bind(i64::from(new.is_super_admin))
     .bind(now)
@@ -712,6 +716,7 @@ fn decode_user(row: &SqliteRow) -> Result<UserRecord, sqlx::Error> {
         host_gid: row
             .try_get::<Option<i64>, _>("host_gid")?
             .and_then(|value| u32::try_from(value).ok()),
+        uuid: row.try_get("uuid")?,
         disabled: row.try_get::<i64, _>("disabled")? != 0,
         is_super_admin: row.try_get::<i64, _>("is_super_admin")? != 0,
         created_at: crate::audit::parse_rfc3339(&row.try_get::<String, _>("created_at")?)?,

@@ -64,13 +64,15 @@ pub async fn upsert_user(
         return Err(ApiError::validation("用户名不能为空", "username"));
     }
     let now = chrono::Utc::now().to_rfc3339();
+    let user_uuid = uuid::Uuid::new_v4().to_string();
     sqlx::query(
-        "INSERT INTO users (username, role, host_uid, host_gid, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
+        "INSERT INTO users (username, role, host_uid, host_gid, uuid, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) \
          ON CONFLICT (username) DO UPDATE SET \
             role = excluded.role, \
             host_uid = COALESCE(excluded.host_uid, users.host_uid), \
             host_gid = COALESCE(excluded.host_gid, users.host_gid), \
+            uuid = COALESCE(NULLIF(users.uuid, ''), excluded.uuid), \
             disabled = 0, \
             updated_at = excluded.updated_at",
     )
@@ -78,6 +80,7 @@ pub async fn upsert_user(
     .bind(role.as_str())
     .bind(host_uid.map(i64::from))
     .bind(host_gid.map(i64::from))
+    .bind(&user_uuid)
     .bind(now)
     .execute(pool)
     .await

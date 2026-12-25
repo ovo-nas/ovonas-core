@@ -411,7 +411,7 @@ pub async fn load_identity(state: &AppState, user_id: i64) -> Result<FileIdentit
 pub async fn load_identity_db(db: &SqlitePool, user_id: i64) -> Result<FileIdentity, ApiError> {
     use sqlx::Row;
     let row = sqlx::query(
-        "SELECT username, host_uid, host_gid FROM users WHERE id = ?1 AND disabled = 0",
+        "SELECT username, host_uid, host_gid, uuid FROM users WHERE id = ?1 AND disabled = 0",
     )
     .bind(user_id)
     .fetch_optional(db)
@@ -421,6 +421,7 @@ pub async fn load_identity_db(db: &SqlitePool, user_id: i64) -> Result<FileIdent
         ApiError::from_problem(Problem::new(codes::FILE_IDENTITY_UNMAPPED, "用户未映射"))
     })?;
     let username: String = row.try_get("username").map_err(ApiError::from)?;
+    let user_uuid: Option<String> = row.try_get("uuid").map_err(ApiError::from)?;
     let uid: Option<i64> = row.try_get("host_uid").map_err(ApiError::from)?;
     let gid: Option<i64> = row.try_get("host_gid").map_err(ApiError::from)?;
     let (Some(uid), Some(gid)) = (uid, gid) else {
@@ -446,5 +447,6 @@ pub async fn load_identity_db(db: &SqlitePool, user_id: i64) -> Result<FileIdent
             .filter_map(|value| u32::try_from(value).ok())
             .collect(),
         username: Some(username),
+        user_uuid,
     })
 }
