@@ -72,6 +72,7 @@ impl AppState {
             helper.clone(),
             storage.clone(),
             db.clone(),
+            config.database.backup_dir.clone(),
         ));
         let tasks = TaskManager::new(db.clone(), runner, audit.clone());
 

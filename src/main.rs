@@ -125,6 +125,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ovonas_core::storage_monitor::spawn(state.clone());
     // 用户态 Podman 开机自动启动带 ovonas.autostart=true 标签的托管容器。
     ovonas_core::runtime_autostart::spawn(state.clone());
+    // 审计归档策略周期检查（达到阈值时入队本地归档任务）。
+    ovonas_core::audit_archive::spawn(state.clone());
 
     ovonas_core::app::warn_if_missing_dist(&config.web.dist_dir);
 

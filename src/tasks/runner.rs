@@ -7,6 +7,7 @@
 //!   Helper 会用自己的重建结果比对；
 //! * 只有"创建/导入成功"这一类需要落库的副作用在这里发生，失败一律只写任务错误。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,15 +41,22 @@ pub struct StorageTaskRunner {
     helper: Arc<HelperClient>,
     storage: StorageRepository,
     db: SqlitePool,
+    backup_dir: PathBuf,
 }
 
 impl StorageTaskRunner {
     #[must_use]
-    pub fn new(helper: Arc<HelperClient>, storage: StorageRepository, db: SqlitePool) -> Self {
+    pub fn new(
+        helper: Arc<HelperClient>,
+        storage: StorageRepository,
+        db: SqlitePool,
+        backup_dir: PathBuf,
+    ) -> Self {
         Self {
             helper,
             storage,
             db,
+            backup_dir,
         }
     }
 
@@ -73,9 +81,12 @@ impl StorageTaskRunner {
         task: &Task,
         ticket: Option<&TicketToken>,
     ) -> Result<Option<Value>, Problem> {
-        // 文件复制/移动任务不需要一次性授权（权限由 API 的 FileWrite 校验）。
+        // 文件复制/移动与审计归档是 Core 本地任务，不需要 Helper 票据。
         if matches!(task.kind.as_str(), file_kind::COPY | file_kind::MOVE) {
             return self.file_transfer(task).await;
+        }
+        if task.kind.as_str() == crate::audit_archive::TASK_KIND {
+            return crate::audit_archive::run_task(&self.db, &self.backup_dir, task).await;
         }
         let Some(token) = ticket else {
             return Err(Problem::new(
@@ -736,4 +747,5 @@ const SUPPORTED_KINDS: &[&str] = &[
     kind::DISK_PARTITION,
     file_kind::COPY,
     file_kind::MOVE,
+    crate::audit_archive::TASK_KIND,
 ];

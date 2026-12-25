@@ -106,7 +106,7 @@ impl AuditLog {
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
                 // O_NOFOLLOW：拒绝符号链接，避免被替换到任意文件。
-                options.mode(0o660).custom_flags(0o400000);
+                options.mode(0o620).custom_flags(0o400000);
             }
             match options.open(path) {
                 Ok(handle) => *guard = Some(handle),
@@ -273,7 +273,7 @@ pub struct AuditFilter {
     pub module: Option<String>,
 }
 
-fn decode_event(row: &sqlx::sqlite::SqliteRow) -> Result<AuditEvent, sqlx::Error> {
+pub(crate) fn decode_event(row: &sqlx::sqlite::SqliteRow) -> Result<AuditEvent, sqlx::Error> {
     let id: String = row.try_get("id")?;
     let at: String = row.try_get("at")?;
     let source: String = row.try_get("source")?;

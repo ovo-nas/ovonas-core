@@ -17,6 +17,7 @@
 pub mod api;
 pub mod app;
 pub mod audit;
+pub mod audit_archive;
 pub mod catalog;
 pub mod clock;
 pub mod db;

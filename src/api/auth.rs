@@ -487,6 +487,7 @@ fn parse_operation_kind(value: &str) -> Option<OperationKind> {
         "network.manage" => Op::NetworkManage,
         "runtime.settings" => Op::RuntimeSettings,
         "audit.clear" => Op::AuditClear,
+        "audit.archive" => Op::AuditArchive,
         _ => return None,
     })
 }
@@ -519,6 +520,7 @@ mod tests {
             "storage.btrfs.device_add",
             "app.install",
             "file.purge",
+            "audit.archive",
         ] {
             let op = parse_operation_kind(value).expect("应识别");
             assert_eq!(op.as_str(), value);

@@ -8,6 +8,7 @@
 pub mod alerts;
 pub mod apps;
 pub mod audit;
+pub mod audit_archive;
 pub mod auth;
 pub mod dto;
 pub mod files;
@@ -206,6 +207,12 @@ pub fn router() -> Router<AppState> {
         .route("/audit", get(audit::list_events))
         .route("/audit/events", get(audit::list_events))
         .route("/audit/clear", post(audit::clear_events))
+        .route(
+            "/audit/archive/policy",
+            get(audit_archive::get_policy).put(audit_archive::update_policy),
+        )
+        .route("/audit/archive/archives", get(audit_archive::list_archives))
+        .route("/audit/archive/run", post(audit_archive::run_archive))
         .fallback(unknown_route)
 }
 
