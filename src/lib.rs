@@ -25,6 +25,7 @@ pub mod error;
 pub mod file_access;
 pub mod ftp;
 pub mod identity_sync;
+pub mod installed_apps;
 pub mod linux_auth;
 pub mod nfs;
 pub mod registry;

@@ -12,13 +12,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use ovonas_common::app::{
+    app_action_target, app_install_digest, app_project_name, app_uninstall_digest,
+    app_update_digest, sha256_hex,
+};
 use ovonas_common::error::{Problem, codes};
 use ovonas_common::ids::TaskId;
 use ovonas_common::rpc::{
-    FILE_CHUNK_MAX, Request, RpcRequest, RpcResult, StorageBtrfsDeviceAddParams,
-    StorageCreatePoolParams, StorageDestroyPoolParams, StorageDeviceId, StorageImportPoolParams,
-    StorageMountParams, StorageOperationOutcome, StoragePartitionDiskParams, StorageScrubParams,
-    StorageUnmountParams, StorageWipeDeviceParams, TicketToken,
+    AppDeployParams, AppLifecycleOutcome, AppUninstallParams, FILE_CHUNK_MAX, OperationKind,
+    Request, RpcRequest, RpcResult, StorageBtrfsDeviceAddParams, StorageCreatePoolParams,
+    StorageDestroyPoolParams, StorageDeviceId, StorageImportPoolParams, StorageMountParams,
+    StorageOperationOutcome, StoragePartitionDiskParams, StorageScrubParams, StorageUnmountParams,
+    StorageWipeDeviceParams, TicketToken, TicketUse,
 };
 use ovonas_common::task::{Task, TaskProgress};
 use ovonas_rpc::{ClientError, HelperClient};
@@ -28,6 +33,10 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use crate::file_access::FileAccess;
+use crate::installed_apps::{
+    self as app_store, AppDeployTaskPayload, AppUninstallTaskPayload, InstalledApp,
+    kind as app_kind,
+};
 use crate::storage::{
     CreateTaskPayload, FileTaskPayload, PartitionTaskPayload, PoolMember, PoolRecord,
     PoolTaskPayload, StorageRepository, WipeTaskPayload, file_kind, filesystem_arg, kind,
@@ -108,6 +117,9 @@ impl StorageTaskRunner {
             kind::POOL_DESTROY => self.pool_action(task, token, PoolAction::Destroy).await,
             kind::DISK_WIPE => self.wipe(task, token).await,
             kind::DISK_PARTITION => self.partition(task, token).await,
+            app_kind::INSTALL => self.app_deploy(task, token, false).await,
+            app_kind::UPDATE => self.app_deploy(task, token, true).await,
+            app_kind::UNINSTALL => self.app_uninstall(task, token).await,
             other => Err(Problem::new(
                 codes::VALIDATION,
                 format!("不支持的任务类型：{other}"),
@@ -602,6 +614,170 @@ impl StorageTaskRunner {
         })))
     }
 
+    async fn app_deploy(
+        &self,
+        task: &Task,
+        token: &TicketToken,
+        update: bool,
+    ) -> Result<Option<Value>, Problem> {
+        let payload: AppDeployTaskPayload = decode(task)?;
+        let expected_project = app_project_name(&payload.app_id)
+            .ok_or_else(|| Problem::new(codes::VALIDATION, "应用 ID 不合法"))?;
+        if payload.project != expected_project {
+            return Err(Problem::new(codes::VALIDATION, "应用项目名与 ID 不匹配"));
+        }
+        let computed = sha256_hex(&payload.compose);
+        if computed != payload.compose_sha256 {
+            return Err(Problem::new(
+                codes::RPC_TARGET_MISMATCH,
+                "应用任务中的 Compose 内容与摘要不一致",
+            ));
+        }
+        let target = app_action_target(&payload.app_id);
+        let (operation, digest) = if update {
+            (
+                OperationKind::AppUpdate,
+                app_update_digest(
+                    &payload.app_id,
+                    payload.version.as_deref(),
+                    payload.repository.as_deref(),
+                    payload.commit.as_deref(),
+                    &computed,
+                ),
+            )
+        } else {
+            (
+                OperationKind::AppInstall,
+                app_install_digest(
+                    &payload.app_id,
+                    payload.version.as_deref(),
+                    payload.repository.as_deref(),
+                    payload.commit.as_deref(),
+                    &computed,
+                ),
+            )
+        };
+        let ticket = TicketUse {
+            token: token.clone(),
+            op: operation,
+            target: target.clone(),
+            operation_digest: digest.clone(),
+        };
+        let params = AppDeployParams {
+            user_id: payload.user_id,
+            app_id: payload.app_id.clone(),
+            project: payload.project.clone(),
+            version: payload.version.clone(),
+            repository: payload.repository.clone(),
+            commit: payload.commit.clone(),
+            compose: payload.compose.clone(),
+            compose_sha256: computed.clone(),
+            ticket,
+        };
+        let request = if update {
+            RpcRequest::AppUpdate(params)
+        } else {
+            RpcRequest::AppInstall(params)
+        };
+        let outcome = self.call_app(request).await?;
+        let now = Utc::now().to_rfc3339();
+        let installed_at = app_store::get(&self.db, payload.user_id, &payload.app_id)
+            .await
+            .map_err(|error| {
+                Problem::new(codes::INTERNAL, "读取已安装应用记录失败")
+                    .with_detail(error.to_string())
+            })?
+            .map(|record| record.installed_at)
+            .unwrap_or_else(|| now.clone());
+        let record = InstalledApp {
+            user_id: payload.user_id,
+            app_id: payload.app_id.clone(),
+            project: payload.project.clone(),
+            version: payload.version.clone(),
+            repository: payload.repository.clone(),
+            commit: payload.commit.clone(),
+            compose_sha256: computed.clone(),
+            compose: payload.compose.clone(),
+            status: "installed".to_owned(),
+            installed_at,
+            updated_at: now,
+        };
+        app_store::upsert(&self.db, &record)
+            .await
+            .map_err(|error| {
+                Problem::new(codes::INTERNAL, "应用已部署但写入安装记录失败")
+                    .with_detail(error.to_string())
+            })?;
+        Ok(Some(json!({
+            "app_id": outcome.app_id,
+            "project": outcome.project,
+            "action": outcome.action.as_str(),
+            "compose_sha256": outcome.compose_sha256,
+            "message": outcome.message,
+        })))
+    }
+
+    async fn app_uninstall(
+        &self,
+        task: &Task,
+        token: &TicketToken,
+    ) -> Result<Option<Value>, Problem> {
+        let payload: AppUninstallTaskPayload = decode(task)?;
+        let expected_project = app_project_name(&payload.app_id)
+            .ok_or_else(|| Problem::new(codes::VALIDATION, "应用 ID 不合法"))?;
+        if payload.project != expected_project {
+            return Err(Problem::new(codes::VALIDATION, "应用项目名与 ID 不匹配"));
+        }
+        let target = app_action_target(&payload.app_id);
+        let digest = app_uninstall_digest(&payload.app_id, &payload.project);
+        let params = AppUninstallParams {
+            user_id: payload.user_id,
+            app_id: payload.app_id.clone(),
+            project: payload.project.clone(),
+            ticket: TicketUse {
+                token: token.clone(),
+                op: OperationKind::AppUninstall,
+                target,
+                operation_digest: digest,
+            },
+        };
+        let outcome = self.call_app(RpcRequest::AppUninstall(params)).await?;
+        app_store::delete(&self.db, payload.user_id, &payload.app_id)
+            .await
+            .map_err(|error| {
+                Problem::new(codes::INTERNAL, "应用已卸载但删除安装记录失败")
+                    .with_detail(error.to_string())
+            })?;
+        Ok(Some(json!({
+            "app_id": outcome.app_id,
+            "project": outcome.project,
+            "action": outcome.action.as_str(),
+            "message": outcome.message,
+        })))
+    }
+
+    async fn call_app(&self, request: RpcRequest) -> Result<AppLifecycleOutcome, Problem> {
+        let request = Request::new(request);
+        let method = request.body.method();
+        match self
+            .helper
+            .call_with_timeout(&request, Duration::from_secs(900))
+            .await
+        {
+            Ok(RpcResult::AppLifecycle(outcome)) => Ok(outcome),
+            Ok(RpcResult::Denied(problem)) => Err(problem),
+            Ok(other) => Err(Problem::new(
+                codes::RPC_PROTOCOL,
+                "Helper 对应用部署返回了意外的响应类型",
+            )
+            .with_detail(format!(
+                "{method} → {}",
+                crate::api::rpc_result_kind(&other)
+            ))),
+            Err(error) => Err(client_error(&error)),
+        }
+    }
+
     async fn update_progress(&self, id: TaskId, stage: &str, message: String, percent: Option<u8>) {
         let progress = TaskProgress {
             percent,
@@ -748,4 +924,7 @@ const SUPPORTED_KINDS: &[&str] = &[
     file_kind::COPY,
     file_kind::MOVE,
     crate::audit_archive::TASK_KIND,
+    app_kind::INSTALL,
+    app_kind::UPDATE,
+    app_kind::UNINSTALL,
 ];

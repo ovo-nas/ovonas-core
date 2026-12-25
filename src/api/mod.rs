@@ -45,6 +45,8 @@ pub fn router() -> Router<AppState> {
         .route("/apps", get(apps::list_apps))
         .route("/apps/{id}", get(apps::get_app))
         .route("/apps/{id}/install", post(apps::install_app))
+        .route("/apps/{id}/update", post(apps::update_app))
+        .route("/apps/{id}/uninstall", post(apps::uninstall_app))
         .route("/runtime", get(runtime::get_runtime))
         .route(
             "/runtime/containers",
@@ -250,6 +252,7 @@ pub(crate) fn rpc_result_kind(result: &ovonas_common::rpc::RpcResult) -> &'stati
         RpcResult::RuntimeImagePulled(_) => "runtime_image_pulled",
         RpcResult::RuntimeComposeProjects(_) => "runtime_compose_projects",
         RpcResult::RuntimeComposeAction(_) => "runtime_compose_action",
+        RpcResult::AppLifecycle(_) => "app_lifecycle",
         RpcResult::RuntimeNetworks(_) => "runtime_networks",
         RpcResult::RuntimeNetworkAction(_) => "runtime_network_action",
         RpcResult::RuntimePreferences(_) => "runtime_preferences",

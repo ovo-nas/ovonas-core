@@ -180,7 +180,9 @@ impl From<ClientError> for ApiError {
 #[must_use]
 pub fn status_for_code(code: &str) -> StatusCode {
     match code {
-        codes::VALIDATION | codes::FILE_PATH_INVALID => StatusCode::BAD_REQUEST,
+        codes::VALIDATION | codes::FILE_PATH_INVALID | codes::APP_COMPOSE_REJECTED => {
+            StatusCode::BAD_REQUEST
+        }
         codes::UNAUTHENTICATED | codes::REAUTH_FAILED => StatusCode::UNAUTHORIZED,
         codes::FORBIDDEN
         | codes::REAUTH_REQUIRED
@@ -212,7 +214,10 @@ pub fn status_for_code(code: &str) -> StatusCode {
         | codes::RPC_TICKET_EXPIRED
         | codes::RPC_TARGET_MISMATCH
         | codes::RPC_PEER_REJECTED => StatusCode::FORBIDDEN,
-        codes::FILE_IDENTITY_UNMAPPED | codes::FILE_CONFLICT => StatusCode::CONFLICT,
+        codes::FILE_IDENTITY_UNMAPPED | codes::FILE_CONFLICT | codes::APP_ALREADY_INSTALLED => {
+            StatusCode::CONFLICT
+        }
+        codes::APP_NOT_INSTALLED => StatusCode::NOT_FOUND,
         codes::FILE_IO_ERROR => StatusCode::INTERNAL_SERVER_ERROR,
         codes::STORAGE_UNSUPPORTED
         | codes::STORAGE_PLAN_BLOCKED

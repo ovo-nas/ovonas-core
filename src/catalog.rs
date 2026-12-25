@@ -9,10 +9,12 @@
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
+use ovonas_common::app::{app_project_name, sha256_hex};
 use serde::{Deserialize, Serialize};
 
 use crate::app::AppState;
 use crate::error::ApiError;
+use crate::installed_apps::InstalledApp;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppMetadata {
@@ -94,6 +96,12 @@ pub struct CatalogApp {
     pub repository: Option<String>,
     pub commit: Option<String>,
     pub updated_at: Option<String>,
+    /// 商店安装使用的固定 Compose 项目名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// 当前 catalog 中 compose.yaml 的 SHA-256（部署摘要绑定其内容）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose_sha256: Option<String>,
 }
 
 /// 应用详情（含 compose / readme / 风险）。
@@ -209,12 +217,18 @@ fn load_all(catalog_dir: &Path) -> Vec<LoadedApp> {
     apps
 }
 
-fn to_view(loaded: &LoadedApp) -> CatalogApp {
+fn to_view(loaded: &LoadedApp, installed: Option<&InstalledApp>) -> CatalogApp {
     let manifest = &loaded.manifest;
     let updated_at = std::fs::metadata(loaded.dir.join("app.yaml"))
         .and_then(|meta| meta.modified())
         .ok()
         .map(|time| DateTime::<Utc>::from(time).to_rfc3339());
+    let compose_sha256 = loaded
+        .compose_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| read_under(&loaded.dir, name))
+        .map(|text| sha256_hex(&text));
     CatalogApp {
         id: manifest.id.clone(),
         name: manifest.name.clone(),
@@ -225,26 +239,39 @@ fn to_view(loaded: &LoadedApp) -> CatalogApp {
         metadata: manifest.metadata.clone(),
         requirements: manifest.requirements.clone(),
         maintainer: manifest.maintainer.clone(),
-        installed: false,
-        installed_version: None,
-        status: None,
+        installed: installed.is_some(),
+        installed_version: installed.and_then(|item| item.version.clone()),
+        status: installed.map(|item| item.status.clone()),
         repository: manifest.repository.clone(),
         commit: manifest.commit.clone(),
         updated_at,
+        project: installed
+            .map(|item| item.project.clone())
+            .or_else(|| app_project_name(&manifest.id)),
+        compose_sha256,
     }
 }
 
-/// 列出 Catalog 中所有合法应用。
+/// 列出 Catalog 中所有合法应用，并合并当前用户的安装状态。
 #[must_use]
-pub fn list(state: &AppState) -> Vec<CatalogApp> {
+pub fn list(state: &AppState, installed: &[InstalledApp]) -> Vec<CatalogApp> {
     load_all(&state.config.apps.catalog_dir)
         .iter()
-        .map(to_view)
+        .map(|loaded| {
+            let record = installed
+                .iter()
+                .find(|item| item.app_id == loaded.manifest.id);
+            to_view(loaded, record)
+        })
         .collect()
 }
 
-/// 读取单个应用详情。
-pub fn get(state: &AppState, id: &str) -> Result<AppDetail, ApiError> {
+/// 读取单个应用详情，并附带当前用户的安装状态。
+pub fn get(
+    state: &AppState,
+    id: &str,
+    installed: Option<&InstalledApp>,
+) -> Result<AppDetail, ApiError> {
     let loaded = load_all(&state.config.apps.catalog_dir)
         .into_iter()
         .find(|app| app.manifest.id == id)
@@ -262,7 +289,7 @@ pub fn get(state: &AppState, id: &str) -> Result<AppDetail, ApiError> {
     let readme = read_under(&loaded.dir, "README.md");
     let risks = compose.as_deref().map(scan_risks).unwrap_or_default();
     Ok(AppDetail {
-        app: to_view(&loaded),
+        app: to_view(&loaded, installed),
         compose,
         readme,
         env: None,
