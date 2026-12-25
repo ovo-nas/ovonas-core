@@ -338,13 +338,12 @@ impl StorageBackend<FtpUser> for ShareBackend {
             return Ok(items);
         }
         let target = resolve(&self.state, user, path.as_ref()).await?;
-        let listing = target
+        let entries = target
             .access
-            .list(&target.rel)
+            .list_all(&target.rel)
             .await
             .map_err(|error| error_to_ftp(&error, ErrorKind::PermanentDirectoryNotAvailable))?;
-        Ok(listing
-            .entries
+        Ok(entries
             .into_iter()
             .map(|entry| Fileinfo {
                 path: PathBuf::from(format!(
@@ -420,21 +419,63 @@ impl StorageBackend<FtpUser> for ShareBackend {
         path: P,
         start_pos: u64,
     ) -> Result<u64, FtpError> {
-        if start_pos != 0 {
-            // v1 不实现 REST 续传；明确拒绝，避免把续传误当成从头覆盖。
-            return Err(FtpError::from(ErrorKind::CommandNotImplemented));
-        }
         let target = resolve(&self.state, user, path.as_ref()).await?;
         if target.read_only || target.rel.is_empty() {
             return Err(FtpError::from(ErrorKind::PermissionDenied));
         }
-        // 流式写入 Helper 分块会话，内存占用固定在单个分块大小，支持超大文件。
+        // 支持 REST 续传与 APPE 追加：先读取已有前缀并以分块方式写入新临时文件，
+        // 再在 start_pos 之后追加本次数据（内存仍固定在单块大小）。
+        if start_pos > 0 {
+            let entry = target
+                .access
+                .stat(&target.rel)
+                .await
+                .map_err(|error| error_to_ftp(&error, ErrorKind::PermanentFileNotAvailable))?;
+            if start_pos > entry.size_bytes {
+                return Err(FtpError::from(ErrorKind::LocalError));
+            }
+        }
         let session = target
             .access
             .open_write(&target.rel, true)
             .await
             .map_err(|error| error_to_ftp(&error, ErrorKind::LocalError))?;
         let mut offset = 0u64;
+        if start_pos > 0 {
+            let read_handle = match target.access.open_read(&target.rel).await {
+                Ok(handle) => handle,
+                Err(error) => {
+                    target.access.abort_write(&session).await;
+                    return Err(error_to_ftp(&error, ErrorKind::LocalError));
+                }
+            };
+            while offset < start_pos {
+                let len = (start_pos - offset).min(u64::from(FILE_CHUNK_MAX)) as u32;
+                match target.access.read_chunk(&read_handle, offset, len).await {
+                    Ok((bytes, _)) if !bytes.is_empty() => {
+                        if let Err(error) =
+                            target.access.write_chunk(&session, offset, &bytes).await
+                        {
+                            target.access.abort_write(&session).await;
+                            let _ = target.access.close_read(&read_handle).await;
+                            return Err(error_to_ftp(&error, ErrorKind::LocalError));
+                        }
+                        offset += bytes.len() as u64;
+                    }
+                    Ok(_) => {
+                        target.access.abort_write(&session).await;
+                        let _ = target.access.close_read(&read_handle).await;
+                        return Err(FtpError::from(ErrorKind::LocalError));
+                    }
+                    Err(error) => {
+                        target.access.abort_write(&session).await;
+                        let _ = target.access.close_read(&read_handle).await;
+                        return Err(error_to_ftp(&error, ErrorKind::LocalError));
+                    }
+                }
+            }
+            let _ = target.access.close_read(&read_handle).await;
+        }
         let mut buffer = vec![0u8; FILE_CHUNK_MAX as usize];
         loop {
             let read = match input.read(&mut buffer).await {

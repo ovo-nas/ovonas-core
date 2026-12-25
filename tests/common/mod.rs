@@ -217,7 +217,9 @@ impl MockHelper {
                             id,
                             RpcResult::Identity(IdentityOperationResult::Listing(Vec::new())),
                         ),
-                        RpcRequest::ConsumeTicket(params) if ticket_consume_enabled.load(Ordering::Relaxed) => {
+                        RpcRequest::ConsumeTicket(params)
+                            if ticket_consume_enabled.load(Ordering::Relaxed) =>
+                        {
                             let now = chrono::Utc::now();
                             ovonas_common::rpc::Response::ok(
                                 id,

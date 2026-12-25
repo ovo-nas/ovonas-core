@@ -183,7 +183,7 @@ impl FileAccess {
             .call(RpcRequest::FileMkdir(FileMkdirParams {
                 pool_id: self.pool_id.clone(),
                 mount_path: self.mount_path.clone(),
-                parent: parent.to_owned(),
+                parent: self.full(parent),
                 name: name.to_owned(),
                 identity: self.identity.clone(),
             }))

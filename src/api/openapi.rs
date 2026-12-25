@@ -5,7 +5,9 @@
 use axum::Json;
 use utoipa::OpenApi;
 
-use crate::api::{audit, auth, dto, groups, health, settings, storage, system, tasks, users};
+use crate::api::{
+    audit, auth, dto, groups, health, settings, shares, storage, system, tasks, users,
+};
 
 /// 聚合所有 handler 的 OpenAPI 文档。
 #[derive(Debug, OpenApi)]
@@ -39,6 +41,11 @@ use crate::api::{audit, auth, dto, groups, health, settings, storage, system, ta
         groups::remove_member,
         settings::get_settings,
         settings::update_settings,
+        shares::list_shares,
+        shares::create_share,
+        shares::get_share,
+        shares::update_share,
+        shares::delete_share,
         tasks::list_tasks,
         tasks::get_task,
         tasks::task_events,
@@ -84,6 +91,10 @@ use crate::api::{audit, auth, dto, groups, health, settings, storage, system, ta
         dto::GroupList,
         dto::GroupMemberView,
         dto::CreateGroupRequest,
+        shares::ShareView,
+        shares::ShareList,
+        shares::CreateShareRequest,
+        shares::UpdateShareRequest,
         dto::SystemMetricsView,
         dto::CpuMetricsView,
         dto::MemoryMetricsView,

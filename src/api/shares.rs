@@ -11,6 +11,7 @@ use ovonas_common::audit::{AuditEvent, AuditOutcome, AuditSource};
 use ovonas_common::auth::Permission;
 use ovonas_common::ids::PoolId;
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 use crate::api::auth::AuthUser;
 use crate::app::AppState;
@@ -18,7 +19,7 @@ use crate::error::ApiError;
 use crate::shares::{self, NewShare, SharePatch, ShareProtocol, ShareRecord};
 
 /// 共享视图。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ShareView {
     pub id: String,
     pub name: String,
@@ -58,7 +59,7 @@ impl From<ShareRecord> for ShareView {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ShareList {
     pub items: Vec<ShareView>,
 }
@@ -68,7 +69,7 @@ pub struct ShareQuery {
     pub protocol: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateShareRequest {
     pub name: String,
     pub protocol: String,
@@ -95,7 +96,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateShareRequest {
     pub name: Option<String>,
     pub path: Option<String>,
@@ -115,6 +116,17 @@ fn parse_pool(raw: &str) -> Result<PoolId, ApiError> {
 }
 
 /// `GET /api/v1/shares`
+#[utoipa::path(
+    get,
+    path = "/api/v1/shares",
+    tag = "shares",
+    params(("protocol" = Option<String>, Query, description = "可选协议过滤：smb / webdav / ftp / nfs")),
+    responses(
+        (status = 200, description = "共享列表", body = ShareList),
+        (status = 401, description = "未认证", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "缺少 ShareConfig 权限", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
 pub async fn list_shares(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -133,6 +145,18 @@ pub async fn list_shares(
 }
 
 /// `POST /api/v1/shares`
+#[utoipa::path(
+    post,
+    path = "/api/v1/shares",
+    tag = "shares",
+    request_body = CreateShareRequest,
+    responses(
+        (status = 201, description = "共享已创建", body = ShareView),
+        (status = 400, description = "输入不合法", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 401, description = "未认证", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "缺少 ShareConfig 权限", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
 pub async fn create_share(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -170,6 +194,18 @@ pub async fn create_share(
 }
 
 /// `GET /api/v1/shares/{id}`
+#[utoipa::path(
+    get,
+    path = "/api/v1/shares/{id}",
+    tag = "shares",
+    params(("id" = String, Path, description = "共享 id")),
+    responses(
+        (status = 200, description = "共享详情", body = ShareView),
+        (status = 401, description = "未认证", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "缺少 ShareConfig 权限", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 404, description = "共享不存在", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
 pub async fn get_share(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -180,6 +216,20 @@ pub async fn get_share(
 }
 
 /// `PATCH /api/v1/shares/{id}`
+#[utoipa::path(
+    patch,
+    path = "/api/v1/shares/{id}",
+    tag = "shares",
+    params(("id" = String, Path, description = "共享 id")),
+    request_body = UpdateShareRequest,
+    responses(
+        (status = 200, description = "共享已更新", body = ShareView),
+        (status = 400, description = "输入不合法", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 401, description = "未认证", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "缺少 ShareConfig 权限", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 404, description = "共享不存在", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
 pub async fn update_share(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -222,6 +272,18 @@ pub async fn update_share(
 }
 
 /// `DELETE /api/v1/shares/{id}`
+#[utoipa::path(
+    delete,
+    path = "/api/v1/shares/{id}",
+    tag = "shares",
+    params(("id" = String, Path, description = "共享 id")),
+    responses(
+        (status = 204, description = "共享已删除"),
+        (status = 401, description = "未认证", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 403, description = "缺少 ShareConfig 权限", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 404, description = "共享不存在", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+    )
+)]
 pub async fn delete_share(
     auth: AuthUser,
     State(state): State<AppState>,

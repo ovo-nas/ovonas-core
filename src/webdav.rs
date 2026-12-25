@@ -331,7 +331,7 @@ async fn allowed(state: &AppState, share: &ShareRecord, user_id: i64) -> bool {
 }
 
 fn problem_response(error: ApiError) -> Response {
-    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+    error.into_response()
 }
 
 fn fs_error(error: &ApiError) -> FsError {
@@ -508,11 +508,10 @@ impl DavFileSystem for ShareFs {
             let rel = rel_path(path)?;
             let listing = self
                 .access
-                .list(&rel)
+                .list_all(&rel)
                 .await
                 .map_err(|error| fs_error(&error))?;
             let entries: Vec<Box<dyn DavDirEntry>> = listing
-                .entries
                 .into_iter()
                 .map(|entry| Box::new(ShareDirEntry(entry)) as Box<dyn DavDirEntry>)
                 .collect();

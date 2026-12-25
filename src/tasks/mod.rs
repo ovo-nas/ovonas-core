@@ -381,10 +381,21 @@ impl TaskManager {
         task: &Task,
         ticket: Option<TicketToken>,
     ) -> Result<Task, ApiError> {
-        let created = self.create(task).await?;
+        // 先暂存票据再写任务行：worker 一旦看到 queued 任务就必须能取到票据，
+        // 避免“已领取但还没 remember_ticket”导致高危任务随机失败。
+        let has_ticket = ticket.is_some();
         if let Some(ticket) = ticket {
-            self.remember_ticket(created.id, ticket);
+            self.remember_ticket(task.id, ticket);
         }
+        let created = match self.create(task).await {
+            Ok(created) => created,
+            Err(error) => {
+                if has_ticket {
+                    self.forget_ticket(task.id);
+                }
+                return Err(error);
+            }
+        };
         self.worker.notify.notify_one();
         Ok(created)
     }
@@ -395,6 +406,12 @@ impl TaskManager {
             return;
         };
         tickets.insert(id, ticket);
+    }
+
+    fn forget_ticket(&self, id: TaskId) {
+        if let Ok(mut tickets) = self.worker.tickets.lock() {
+            tickets.remove(&id);
+        }
     }
 
     fn take_ticket(&self, id: TaskId) -> Option<TicketToken> {
@@ -459,13 +476,33 @@ impl TaskManager {
             let Some(id) = self.next_queued_id().await? else {
                 return Ok(None);
             };
-            // 乐观迁移：任务可能刚被用户取消，此时 `start` 返回冲突，跳过即可。
+            // 乐观迁移：任务可能刚被用户取消（conflict），跳过继续下一个；
+            // 其它错误（例如 payload JSON 损坏）直接把该任务标为 failed，避免空转死循环。
             match self.start(id).await {
                 Ok(task) => {
                     let ticket = self.take_ticket(id);
                     return Ok(Some((task, ticket)));
                 }
-                Err(_) => continue,
+                Err(error) if error.problem().code == codes::CONFLICT => continue,
+                Err(error) => {
+                    let problem = error.problem().clone();
+                    tracing::error!(%error, task = %id, "领取排队任务失败，标记为失败");
+                    let problem_json =
+                        serde_json::to_string(&problem).unwrap_or_else(|_| "{}".to_owned());
+                    let result = sqlx::query(
+                        "UPDATE tasks SET status = 'failed', error = ?1, updated_at = ?2 \
+                         WHERE id = ?3 AND status = 'queued'",
+                    )
+                    .bind(problem_json)
+                    .bind(Utc::now().to_rfc3339())
+                    .bind(id.to_string())
+                    .execute(&self.pool)
+                    .await;
+                    if let Err(db_error) = result {
+                        return Err(ApiError::from(db_error));
+                    }
+                    continue;
+                }
             }
         }
     }
