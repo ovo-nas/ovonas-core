@@ -80,6 +80,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = AppState::new(Arc::new(config.clone()), pool).with_config_path(args.config.clone());
 
+    // 4.2 协议开关：首次从 config.toml 导入，之后以 SQLite 为准并同步到运行时。
+    if let Err(error) = ovonas_core::shares::seed_protocols(&state).await {
+        tracing::warn!(%error, "初始化文件共享协议开关失败，沿用配置默认值");
+    }
+    if let Err(error) = ovonas_core::shares::sync_runtime(&state).await {
+        tracing::warn!(%error, "同步文件共享协议开关到运行时失败");
+    }
+
     // P0 调试入口：admin_users 为空且设置了环境变量时创建一个管理员。
     match session::admin::bootstrap_from_env(&state.db).await {
         Ok(Some(username)) => tracing::warn!(
@@ -132,16 +140,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     ovonas_core::app::warn_if_missing_dist(&config.web.dist_dir);
 
-    // 6. 可选的内置共享协议服务（WebDAV / FTP）。都跑在 Core 进程内，
-    //    文件 I/O 仍经 Helper，身份由 Basic/FTP 登录解析为 ovoNAS user_id。
-    if state.config.shares.webdav_enabled {
-        let share_state = state.clone();
-        tokio::spawn(async move { ovonas_core::webdav::run(share_state).await });
-    }
-    if state.config.shares.ftp_enabled {
-        let share_state = state.clone();
-        tokio::spawn(async move { ovonas_core::ftp::run(share_state).await });
-    }
+    // 6. 文件共享协议服务：按运行时开火热启动/停止 WebDAV 与 FTP（SMB/NFS 由
+    //    Helper 配置生成与重载）。文件 I/O 仍经 Helper，身份由登录解析为用户。
+    ovonas_core::share_runtime::spawn(state.clone());
 
     // 7. 监听并存服务。
     let app = router(state);

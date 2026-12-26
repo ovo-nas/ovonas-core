@@ -46,6 +46,8 @@ pub struct AppState {
     pub config_path: Option<Arc<PathBuf>>,
     /// 首次安装引导的创建锁（防止并发创建两个“第一个管理员”）。
     pub setup_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 文件共享四协议运行时开关（SMB / WebDAV / FTP / NFS）。
+    pub share_runtime: crate::share_runtime::ShareRuntime,
 }
 
 impl AppState {
@@ -75,8 +77,10 @@ impl AppState {
             config.database.backup_dir.clone(),
         ));
         let tasks = TaskManager::new(db.clone(), runner, audit.clone());
+        let share_runtime = crate::share_runtime::ShareRuntime::from_config(&config);
 
         Self {
+            share_runtime,
             tasks,
             storage,
             audit,

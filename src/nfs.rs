@@ -1,9 +1,8 @@
-//! NFS 共享应用：把 `shares` 表中的 NFS 记录翻译成 Helper 的结构化配置。
+//! NFS 共享应用：按协议开关把所有在线存储池翻译成 Helper 的结构化导出配置。
 //!
 //! Core 不写 `/etc/exports.d`，也不执行 `exportfs`；Helper 负责生成、
-//! 校验并 reload。
-
-use std::path::Path;
+//! 校验并 reload。NFS 使用 `sec=sys` 客户端 UID 映射，不做用户级过滤，
+//! 客户端范围由协议级 `nfs_clients` 限制（显式 IP/CIDR，不允许 `*`）。
 
 use ovonas_common::rpc::{
     NfsApplyParams, NfsApplyResult, NfsExportSpec, Request, RpcRequest, RpcResult,
@@ -11,31 +10,28 @@ use ovonas_common::rpc::{
 
 use crate::app::AppState;
 use crate::error::ApiError;
-use crate::shares::{self, ShareProtocol};
+use crate::shares::{self, ShareProtocol, shared_pools};
 
 /// 重新生成并应用 NFS 导出配置。
 pub async fn apply(state: &AppState) -> Result<NfsApplyResult, ApiError> {
-    let enabled = state.config.shares.nfs_enabled;
+    let enabled = state.share_runtime.is_enabled(ShareProtocol::Nfs);
     let mut exports = Vec::new();
     if enabled {
-        for share in shares::list(&state.db, Some(ShareProtocol::Nfs)).await? {
-            if !share.enabled {
-                continue;
-            }
-            let pool = state.storage.get(share.pool_id).await?;
-            let path = if share.path.is_empty() {
-                pool.mount_path.clone()
-            } else {
-                Path::new(&pool.mount_path)
-                    .join(&share.path)
-                    .to_string_lossy()
-                    .into_owned()
-            };
+        let clients = shares::get_protocol(&state.db, ShareProtocol::Nfs)
+            .await?
+            .nfs_clients;
+        if clients.trim().is_empty() {
+            return Err(ApiError::validation(
+                "NFS 客户端列表不能为空",
+                "nfs_clients",
+            ));
+        }
+        for pool in shared_pools(state).await? {
             exports.push(NfsExportSpec {
-                name: share.name,
-                path,
-                read_only: share.read_only,
-                clients: share.nfs_clients,
+                name: pool.name.clone(),
+                path: pool.mount_path.clone(),
+                read_only: false,
+                clients: clients.clone(),
             });
         }
     }
@@ -59,7 +55,7 @@ pub async fn apply(state: &AppState) -> Result<NfsApplyResult, ApiError> {
 
 /// 启动/共享变更后的 best-effort 应用。
 pub async fn apply_or_warn(state: &AppState, context: &str) {
-    if !state.config.shares.nfs_enabled {
+    if !state.share_runtime.is_enabled(ShareProtocol::Nfs) {
         let path = state
             .config
             .shares

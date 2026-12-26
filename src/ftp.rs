@@ -1,9 +1,9 @@
 //! 内置 FTP 服务（§6）。
 //!
-//! * 登录：ovoNAS 用户名 + Argon2 密码；
-//! * 虚拟根：`/` 列出可访问的 FTP 共享，`/<共享名>/...` 映射到共享目录；
+//! * 登录：ovoNAS 用户名 + 密码（PAM 映射 Linux 账号）；
+//! * 虚拟根：`/` 列出在线存储池，`/<存储池名>/...` 映射到当前用户个人 UUID 目录；
 //! * 文件 I/O 全部经 [`FileAccess`] → Helper；删除进回收站；
-//! * 只读共享拒绝写命令。
+//! * 由共享协议开关热启动/停止；按系统权限读写。
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -26,11 +26,15 @@ use unftp_core::storage::{
 use crate::app::AppState;
 use crate::error::ApiError;
 use crate::file_access::FileAccess;
-use crate::shares::{self, ShareProtocol, ShareRecord};
+use crate::shares::{ShareProtocol, shared_pools};
+use crate::storage::PoolRecord;
 use crate::users;
 
 /// 启动 FTP 服务。
 pub async fn run(state: AppState) {
+    if !state.share_runtime.is_enabled(ShareProtocol::Ftp) {
+        return;
+    }
     let bind = state.config.shares.ftp_bind.clone();
     let backend_state = state.clone();
     let auth_state = state.clone();
@@ -136,6 +140,9 @@ impl Authenticator for FtpAuth {
         username: &str,
         creds: &Credentials,
     ) -> Result<Principal, AuthenticationError> {
+        if !self.state.share_runtime.is_enabled(ShareProtocol::Ftp) {
+            return Err(AuthenticationError::BadUser);
+        }
         if self.state.throttle.check(username).is_err() {
             audit_auth(&self.state, username, AuditOutcome::Denied).await;
             return Err(AuthenticationError::BadUser);
@@ -218,13 +225,13 @@ struct Target {
     rel: String,
 }
 
-async fn load_share(state: &AppState, name: &str) -> Result<ShareRecord, FtpError> {
-    let shares = shares::list(&state.db, Some(ShareProtocol::Ftp))
+async fn load_pool(state: &AppState, name: &str) -> Result<PoolRecord, FtpError> {
+    let pools = shared_pools(state)
         .await
         .map_err(|error| error_to_ftp(&error, ErrorKind::PermanentDirectoryNotAvailable))?;
-    shares
+    pools
         .into_iter()
-        .find(|share| share.name == name && share.enabled)
+        .find(|pool| pool.name == name)
         .ok_or_else(|| FtpError::from(ErrorKind::PermanentDirectoryNotAvailable))
 }
 
@@ -239,15 +246,15 @@ async fn resolve(state: &AppState, user: &FtpUser, path: &Path) -> Result<Target
     if rel.split('/').any(|part| part == ".." || part == ".") {
         return Err(FtpError::from(ErrorKind::PermissionDenied));
     }
-    let share = load_share(state, share_name).await?;
-    // 不按共享级 ACL/子目录限制；文件访问由 Helper 按当前用户 UUID 目录隔离。
-    let access = FileAccess::for_user(state, user.id, &share.pool_id.to_string())
+    let pool = load_pool(state, share_name).await?;
+    // 入口固定为在线存储池根；文件访问由 Helper 按当前用户 UUID 目录隔离。
+    let access = FileAccess::for_user(state, user.id, &pool.id.to_string())
         .await
         .map_err(|error| error_to_ftp(&error, ErrorKind::PermanentFileNotAvailable))?;
     Ok(Target {
         access,
-        read_only: share.read_only,
-        share: share.name,
+        read_only: false,
+        share: pool.name.clone(),
         rel,
     })
 }
@@ -299,18 +306,16 @@ impl StorageBackend<FtpUser> for ShareBackend {
     ) -> Result<Vec<Fileinfo<PathBuf, Self::Metadata>>, FtpError> {
         let raw = path.as_ref().to_string_lossy().trim_matches('/').to_owned();
         if raw.is_empty() {
-            let all = shares::list(&self.state.db, Some(ShareProtocol::Ftp))
+            let pools = shared_pools(&self.state)
                 .await
                 .map_err(|error| error_to_ftp(&error, ErrorKind::PermanentDirectoryNotAvailable))?;
-            let mut items = Vec::new();
-            for share in all {
-                if share.enabled {
-                    items.push(Fileinfo {
-                        path: PathBuf::from(format!("/{}", share.name)),
-                        metadata: FtpMeta::virtual_dir(format!("/{}", share.name)),
-                    });
-                }
-            }
+            let items = pools
+                .into_iter()
+                .map(|pool| Fileinfo {
+                    path: PathBuf::from(format!("/{}", pool.name)),
+                    metadata: FtpMeta::virtual_dir(format!("/{}", pool.name)),
+                })
+                .collect();
             return Ok(items);
         }
         let target = resolve(&self.state, user, path.as_ref()).await?;

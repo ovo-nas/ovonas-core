@@ -1,9 +1,9 @@
 //! 内置 WebDAV 服务（§6）。
 //!
-//! * HTTP Basic Auth：ovoNAS 用户名 + Argon2 密码；
-//! * URL `/{share_name}/{path}` 映射到共享的池内目录；
+//! * HTTP Basic Auth：ovoNAS 用户名 + 密码（PAM 映射 Linux 账号）；
+//! * URL `/{存储池名}/{path}` 映射到该池中当前用户的个人 UUID 目录；
 //! * 文件 I/O 全部经 [`FileAccess`] → Helper，Core 不直接碰用户数据；
-//! * `read_only` 共享拒绝所有写方法；删除进回收站。
+//! * 由共享协议开关热启动/停止；删除进回收站。
 
 use std::future::Future;
 use std::io::BufReader;
@@ -34,11 +34,15 @@ use ovonas_common::secret::SecretString;
 use crate::app::AppState;
 use crate::error::ApiError;
 use crate::file_access::FileAccess;
-use crate::shares::{self, ShareProtocol, ShareRecord};
+use crate::shares::ShareProtocol;
 use crate::users;
+use ovonas_storage::pool::PoolStatus;
 
 /// 启动 WebDAV 服务；绑定失败只记录错误，不阻塞 Core 主服务。
 pub async fn run(state: AppState) {
+    if !state.share_runtime.is_enabled(ShareProtocol::Webdav) {
+        return;
+    }
     let bind = state.config.shares.webdav_bind.clone();
     let listener = match tokio::net::TcpListener::bind(&bind).await {
         Ok(listener) => listener,
@@ -164,16 +168,19 @@ impl axum::serve::Listener for TlsListener {
 }
 
 async fn handle(State(state): State<AppState>, request: Request) -> Response {
+    if !state.share_runtime.is_enabled(ShareProtocol::Webdav) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "WebDAV 已关闭\n").into_response();
+    }
     let path = request.uri().path().to_owned();
-    let share_name = path
+    let pool_name = path
         .trim_start_matches('/')
         .split('/')
         .next()
         .unwrap_or_default()
         .to_owned();
 
-    if share_name.is_empty() {
-        return (StatusCode::OK, "ovoNAS WebDAV\n").into_response();
+    if pool_name.is_empty() {
+        return (StatusCode::OK, "ovoNAS WebDAV（使用 /<存储池名>/ 访问）\n").into_response();
     }
 
     let Some((username, password)) = basic_auth(request.headers()) else {
@@ -185,24 +192,25 @@ async fn handle(State(state): State<AppState>, request: Request) -> Response {
         Err(_) => return unauthorized(),
     };
 
-    let share = match find_share(&state, &share_name).await {
-        Ok(share) => share,
-        Err(status) => return (status, "共享不存在或已停用\n").into_response(),
+    let pool = match state.storage.find_by_name(&pool_name).await {
+        Ok(Some(pool)) if pool.status == PoolStatus::Online => pool,
+        Ok(_) => return (StatusCode::NOT_FOUND, "存储池不存在或未挂载\n").into_response(),
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "读取存储池失败\n").into_response(),
     };
-    // 不再按用户/组或共享内路径做限制：WebDAV 统一映射到存储池根，Helper 按
-    // 登录用户的 UUID 目录自动隔离，用户只能看到自己的文件夹。
-    let access = match FileAccess::for_user(&state, user.id, &share.pool_id.to_string()).await {
+    // 入口固定为存储池根：Helper 按登录用户的 UUID 目录自动隔离，
+    // 每个用户只能看到自己的文件夹。
+    let access = match FileAccess::for_user(&state, user.id, &pool.id.to_string()).await {
         Ok(access) => access,
         Err(error) => return problem_response(error),
     };
     let fs = ShareFs {
         access,
-        read_only: share.read_only,
+        read_only: false,
         state: state.clone(),
-        pool_id: share.pool_id.to_string(),
+        pool_id: pool.id.to_string(),
         base: String::new(),
     };
-    let prefix = format!("/{share_name}");
+    let prefix = format!("/{pool_name}");
     let dav = DavHandler::builder()
         .filesystem(Box::new(fs))
         .locksystem(FakeLs::new())
@@ -297,16 +305,6 @@ async fn authenticate(
     }
 }
 
-async fn find_share(state: &AppState, name: &str) -> Result<ShareRecord, StatusCode> {
-    let shares = shares::list(&state.db, Some(ShareProtocol::Webdav))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    shares
-        .into_iter()
-        .find(|share| share.name == name && share.enabled)
-        .ok_or(StatusCode::NOT_FOUND)
-}
-
 fn problem_response(error: ApiError) -> Response {
     error.into_response()
 }
@@ -342,12 +340,16 @@ struct ShareFs {
 impl ShareFs {
     fn full_path(&self, rel: &str) -> String {
         let rel = rel.trim().trim_matches('/');
-        if self.base.is_empty() {
-            rel.to_owned()
-        } else if rel.is_empty() {
-            self.base.clone()
+        // 死属性按用户隔离：不同用户的 UUID 根目录有相同的逻辑路径。
+        let scoped = if rel.is_empty() {
+            format!("user-{}", self.access.user_id())
         } else {
-            format!("{}/{}", self.base, rel)
+            format!("user-{}/{rel}", self.access.user_id())
+        };
+        if self.base.is_empty() {
+            scoped
+        } else {
+            format!("{}/{}", self.base, scoped)
         }
     }
 

@@ -33,6 +33,7 @@ pub mod registry;
 pub mod runtime_autostart;
 pub mod session;
 pub mod settings;
+pub mod share_runtime;
 pub mod shares;
 pub mod smb;
 pub mod storage;

@@ -136,15 +136,10 @@ pub fn router() -> Router<AppState> {
             "/settings",
             get(settings::get_settings).patch(settings::update_settings),
         )
+        .route("/shares", get(shares::list_shares))
         .route(
-            "/shares",
-            get(shares::list_shares).post(shares::create_share),
-        )
-        .route(
-            "/shares/{id}",
-            get(shares::get_share)
-                .patch(shares::update_share)
-                .delete(shares::delete_share),
+            "/shares/{protocol}",
+            axum::routing::patch(shares::update_share_protocol),
         )
         .route(
             "/storage/pools/{id}/files",
