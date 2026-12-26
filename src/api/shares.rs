@@ -1,8 +1,8 @@
-//! `/api/v1/shares`：文件共享四协议开关（SMB / WebDAV / FTP / NFS）。
+//! `/api/v1/shares`：文件共享三协议开关（SMB / WebDAV / FTP）。
 //!
 //! 不再逐条创建共享记录：每个协议一个开关，启用后自动暴露所有在线存储池；
 //! 在线用户按系统权限与个人 UUID 目录隔离访问。`PATCH /shares/{protocol}`
-//! 更新开关与 NFS 客户端列表，并立即重载对应协议服务。
+//! 更新开关并立即重载（或热启停）对应协议服务。
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -23,7 +23,6 @@ use crate::storage::PoolRecord;
 pub struct ShareEndpointView {
     pub pool_id: String,
     pub pool_name: String,
-    /// 存储池挂载路径（NFS 导出路径）。
     pub mount_path: String,
     /// 客户端可使用的访问地址或共享名。
     pub url: String,
@@ -34,19 +33,16 @@ pub struct ShareEndpointView {
 pub struct ShareProtocolView {
     pub protocol: String,
     pub enabled: bool,
-    /// `smb` / `https` / `http` / `ftps` / `ftp` / `nfs`
+    /// `smb` / `https` / `http` / `ftps` / `ftp`
     pub scheme: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
     pub tls: bool,
     pub detail: String,
-    /// 仅 NFS：允许的客户端 IP/CIDR 列表。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub nfs_clients: Option<String>,
     pub pools: Vec<ShareEndpointView>,
 }
 
-/// 四个协议开关列表。
+/// 三个协议开关列表。
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ShareProtocolList {
     pub items: Vec<ShareProtocolView>,
@@ -55,10 +51,7 @@ pub struct ShareProtocolList {
 /// 更新协议开关。
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateShareProtocolRequest {
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(default)]
-    pub nfs_clients: Option<String>,
+    pub enabled: bool,
 }
 
 fn bind_port(bind: &str, default: u16) -> u16 {
@@ -111,11 +104,6 @@ fn protocol_view(
                 "FTP（启用 server.tls 后自动切换 FTPS）；根目录列出在线存储池".to_owned()
             },
         ),
-        ShareProtocol::Nfs => (
-            "nfs".to_owned(),
-            None,
-            "NFS 导出所有在线存储池，按 NFS 客户端列表授权（AUTH_SYS 不做用户级过滤）".to_owned(),
-        ),
     };
     let pools = pools
         .iter()
@@ -129,7 +117,6 @@ fn protocol_view(
                     format!("{scheme}://{host}:{webdav_port}/{}", pool.name)
                 }
                 ShareProtocol::Ftp => format!("{scheme}://{host}:{ftp_port}/{}", pool.name),
-                ShareProtocol::Nfs => format!("nfs://{host}{}", pool.mount_path),
             },
         })
         .collect();
@@ -140,7 +127,6 @@ fn protocol_view(
         bind,
         tls,
         detail,
-        nfs_clients: (record.protocol == ShareProtocol::Nfs).then(|| record.nfs_clients.clone()),
         pools,
     }
 }
@@ -151,7 +137,7 @@ fn protocol_view(
     path = "/api/v1/shares",
     tag = "shares",
     responses(
-        (status = 200, description = "4 个文件共享协议开关与在线存储池入口", body = ShareProtocolList),
+        (status = 200, description = "3 个文件共享协议开关与在线存储池入口", body = ShareProtocolList),
         (status = 401, description = "未认证", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "缺少 ShareConfig 权限", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
     )
@@ -176,11 +162,11 @@ pub async fn list_shares(
     patch,
     path = "/api/v1/shares/{protocol}",
     tag = "shares",
-    params(("protocol" = String, Path, description = "协议：smb / webdav / ftp / nfs")),
+    params(("protocol" = String, Path, description = "协议：smb / webdav / ftp")),
     request_body = UpdateShareProtocolRequest,
     responses(
         (status = 200, description = "协议开关已更新并立即生效", body = ShareProtocolView),
-        (status = 400, description = "输入不合法", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
+        (status = 400, description = "输入不合法（含已移除的 NFS）", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
         (status = 401, description = "未认证", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
         (status = 403, description = "缺少 ShareConfig 权限", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
         (status = 500, description = "协议配置应用失败（已恢复原开关）", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
@@ -196,48 +182,21 @@ pub async fn update_share_protocol(
     let Json(body) =
         payload.map_err(|rejection| ApiError::validation("请求体不合法", rejection.body_text()))?;
     let protocol = ShareProtocol::parse(&raw_protocol)?;
-    if body.enabled.is_none() && body.nfs_clients.is_none() {
-        return Err(ApiError::validation(
-            "至少需要提供 enabled 或 nfs_clients",
-            "body",
-        ));
-    }
-    if protocol != ShareProtocol::Nfs && body.nfs_clients.is_some() {
-        return Err(ApiError::validation(
-            "只有 NFS 支持设置 nfs_clients",
-            "nfs_clients",
-        ));
-    }
+    let enabled = body.enabled;
     let current = shares::get_protocol(&state.db, protocol).await?;
-    let enabled = body.enabled.unwrap_or(current.enabled);
-    let nfs_clients = match body.nfs_clients {
-        Some(raw) => shares::validate_nfs_clients(&raw)?,
-        None => current.nfs_clients.clone(),
-    };
-    if protocol == ShareProtocol::Nfs && enabled && nfs_clients.trim().is_empty() {
-        return Err(ApiError::validation(
-            "启用 NFS 前必须填写客户端 IP/CIDR 列表",
-            "nfs_clients",
-        ));
-    }
-
-    let updated = shares::save_protocol(&state.db, protocol, enabled, &nfs_clients).await?;
+    let updated = shares::save_protocol(&state.db, protocol, enabled).await?;
     state.share_runtime.set_enabled(protocol, enabled);
 
     let apply_result = match protocol {
         ShareProtocol::Smb => crate::smb::apply(&state).await.map(|_| ()),
-        ShareProtocol::Nfs => crate::nfs::apply(&state).await.map(|_| ()),
         ShareProtocol::Webdav | ShareProtocol::Ftp => Ok(()),
     };
     if let Err(error) = apply_result {
         // 应用失败：恢复数据库开关与运行时状态，并尽力恢复原协议配置。
-        let _ =
-            shares::save_protocol(&state.db, protocol, current.enabled, &current.nfs_clients).await;
+        let _ = shares::save_protocol(&state.db, protocol, current.enabled).await;
         state.share_runtime.set_enabled(protocol, current.enabled);
-        match protocol {
-            ShareProtocol::Smb => crate::smb::apply_or_warn(&state, "share.toggle.revert").await,
-            ShareProtocol::Nfs => crate::nfs::apply_or_warn(&state, "share.toggle.revert").await,
-            ShareProtocol::Webdav | ShareProtocol::Ftp => {}
+        if protocol == ShareProtocol::Smb {
+            crate::smb::apply_or_warn(&state, "share.toggle.revert").await;
         }
         audit_protocol(&state, &auth, protocol, enabled, AuditOutcome::Failure).await;
         return Err(error);
@@ -255,22 +214,16 @@ async fn audit_protocol(
     enabled: bool,
     outcome: AuditOutcome,
 ) {
-    let mut detail = serde_json::json!({
-        "protocol": protocol.as_str(),
-        "enabled": enabled,
-    });
-    if protocol == ShareProtocol::Nfs
-        && let Ok(record) = shares::get_protocol(&state.db, protocol).await
-    {
-        detail["nfs_clients"] = serde_json::Value::String(record.nfs_clients);
-    }
     state
         .audit
         .record_lossy(
             &AuditEvent::new(AuditSource::Core, auth.actor(), "share.protocol.update")
                 .with_target(protocol.as_str())
                 .with_outcome(outcome)
-                .with_detail(detail),
+                .with_detail(serde_json::json!({
+                    "protocol": protocol.as_str(),
+                    "enabled": enabled,
+                })),
         )
         .await;
 }

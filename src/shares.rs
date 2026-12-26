@@ -1,8 +1,8 @@
-//! 文件共享协议开关（SMB / WebDAV / FTP / NFS）。
+//! 文件共享协议开关（SMB / WebDAV / FTP）。
 //!
 //! 不再逐条创建共享记录：每个协议一个开关，启用后自动把**所有在线存储池**
 //! 暴露给已认证用户；访问范围由系统权限与个人 UUID 目录隔离。
-//! 协议开关与 NFS 客户端列表持久化在 `share_protocols` 表。
+//! 协议开关持久化在 `share_protocols` 表。
 
 use sqlx::{Row, SqlitePool};
 
@@ -10,18 +10,17 @@ use crate::app::AppState;
 use crate::error::ApiError;
 use ovonas_storage::pool::PoolStatus;
 
-/// 共享协议。
+/// 共享协议（NFS 已移除）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShareProtocol {
     Smb,
     Webdav,
     Ftp,
-    Nfs,
 }
 
 impl ShareProtocol {
-    /// 固定顺序：SMB / WebDAV / FTP / NFS。
-    pub const ALL: [Self; 4] = [Self::Smb, Self::Webdav, Self::Ftp, Self::Nfs];
+    /// 固定顺序：SMB / WebDAV / FTP。
+    pub const ALL: [Self; 3] = [Self::Smb, Self::Webdav, Self::Ftp];
 
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -29,7 +28,6 @@ impl ShareProtocol {
             Self::Smb => "smb",
             Self::Webdav => "webdav",
             Self::Ftp => "ftp",
-            Self::Nfs => "nfs",
         }
     }
 
@@ -38,10 +36,9 @@ impl ShareProtocol {
             "smb" | "cifs" => Ok(Self::Smb),
             "webdav" => Ok(Self::Webdav),
             "ftp" => Ok(Self::Ftp),
-            "nfs" => Ok(Self::Nfs),
             other => Err(ApiError::validation(
                 "不支持的共享协议",
-                format!("{other}（只支持 smb / webdav / ftp / nfs）"),
+                format!("{other}（只支持 smb / webdav / ftp；NFS 已移除）"),
             )),
         }
     }
@@ -60,41 +57,6 @@ impl std::str::FromStr for ShareProtocol {
 pub struct ProtocolRecord {
     pub protocol: ShareProtocol,
     pub enabled: bool,
-    /// NFS 客户端列表（仅 NFS 使用）。
-    pub nfs_clients: String,
-}
-
-/// NFS 客户端列表：空格分隔的单个客户端/CIDR；禁止括号与换行，避免注入 exports 选项。
-pub fn validate_nfs_clients(clients: &str) -> Result<String, ApiError> {
-    let clients = clients.trim();
-    if clients.is_empty() {
-        return Err(ApiError::validation(
-            "NFS 客户端列表不能为空",
-            "nfs_clients",
-        ));
-    }
-    if clients.chars().any(char::is_control) {
-        return Err(ApiError::validation(
-            "NFS 客户端列表不能包含控制字符",
-            "nfs_clients",
-        ));
-    }
-    let mut out = Vec::new();
-    for token in clients.split_whitespace() {
-        if token.len() > 64
-            || token.contains(['(', ')', '\n', '\r', '\0', ',', '*'])
-            || !token
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | ':' | '/' | '-' | '_'))
-        {
-            return Err(ApiError::validation(
-                "NFS 客户端格式不合法（禁止通配符 *）",
-                token,
-            ));
-        }
-        out.push(token);
-    }
-    Ok(out.join(" "))
 }
 
 fn decode(row: &sqlx::sqlite::SqliteRow) -> Result<ProtocolRecord, ApiError> {
@@ -102,16 +64,15 @@ fn decode(row: &sqlx::sqlite::SqliteRow) -> Result<ProtocolRecord, ApiError> {
     Ok(ProtocolRecord {
         protocol: ShareProtocol::parse(&protocol)?,
         enabled: row.try_get::<i64, _>("enabled").map_err(ApiError::from)? != 0,
-        nfs_clients: row.try_get("nfs_clients").map_err(ApiError::from)?,
     })
 }
 
-/// 列出 4 个协议开关（固定 SMB / WebDAV / FTP / NFS 顺序）。
+/// 列出 3 个协议开关（固定 SMB / WebDAV / FTP 顺序）。
 pub async fn list_protocols(pool: &SqlitePool) -> Result<Vec<ProtocolRecord>, ApiError> {
     let rows = sqlx::query(
-        "SELECT protocol, enabled, nfs_clients FROM share_protocols \
+        "SELECT protocol, enabled FROM share_protocols \
          ORDER BY CASE protocol WHEN 'smb' THEN 1 WHEN 'webdav' THEN 2 \
-                                WHEN 'ftp' THEN 3 WHEN 'nfs' THEN 4 ELSE 5 END",
+                                WHEN 'ftp' THEN 3 ELSE 4 END",
     )
     .fetch_all(pool)
     .await
@@ -130,32 +91,23 @@ pub async fn get_protocol(
     pool: &SqlitePool,
     protocol: ShareProtocol,
 ) -> Result<ProtocolRecord, ApiError> {
-    let row = sqlx::query(
-        "SELECT protocol, enabled, nfs_clients FROM share_protocols WHERE protocol = ?1",
-    )
-    .bind(protocol.as_str())
-    .fetch_optional(pool)
-    .await
-    .map_err(ApiError::from)?
-    .ok_or_else(|| ApiError::internal(format!("缺少协议记录：{}", protocol.as_str())))?;
+    let row = sqlx::query("SELECT protocol, enabled FROM share_protocols WHERE protocol = ?1")
+        .bind(protocol.as_str())
+        .fetch_optional(pool)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::internal(format!("缺少协议记录：{}", protocol.as_str())))?;
     decode(&row)
 }
 
-/// 写入协议开关与 NFS 客户端列表（调用方完成校验）。
+/// 写入协议开关。
 pub async fn save_protocol(
     pool: &SqlitePool,
     protocol: ShareProtocol,
     enabled: bool,
-    nfs_clients: &str,
 ) -> Result<ProtocolRecord, ApiError> {
-    let stored_clients = if protocol == ShareProtocol::Nfs {
-        nfs_clients.trim().to_owned()
-    } else {
-        String::new()
-    };
-    sqlx::query("UPDATE share_protocols SET enabled = ?1, nfs_clients = ?2 WHERE protocol = ?3")
+    sqlx::query("UPDATE share_protocols SET enabled = ?1 WHERE protocol = ?2")
         .bind(i64::from(enabled))
-        .bind(stored_clients)
         .bind(protocol.as_str())
         .execute(pool)
         .await
@@ -177,7 +129,6 @@ pub async fn seed_protocols(state: &AppState) -> Result<(), ApiError> {
         (ShareProtocol::Smb, state.config.shares.smb_enabled),
         (ShareProtocol::Webdav, state.config.shares.webdav_enabled),
         (ShareProtocol::Ftp, state.config.shares.ftp_enabled),
-        (ShareProtocol::Nfs, state.config.shares.nfs_enabled),
     ] {
         sqlx::query("UPDATE share_protocols SET enabled = ?1 WHERE protocol = ?2")
             .bind(i64::from(enabled))
@@ -197,10 +148,17 @@ pub async fn seed_protocols(state: &AppState) -> Result<(), ApiError> {
 /// 把数据库中的协议开关同步到运行时状态（启动时调用）。
 pub async fn sync_runtime(state: &AppState) -> Result<(), ApiError> {
     let records = list_protocols(&state.db).await?;
-    let mut flags = crate::share_runtime::ShareFlags::default();
-    for record in records {
-        flags.set(record.protocol, record.enabled);
-    }
+    let flags = crate::share_runtime::ShareFlags {
+        smb: records
+            .iter()
+            .any(|r| r.protocol == ShareProtocol::Smb && r.enabled),
+        webdav: records
+            .iter()
+            .any(|r| r.protocol == ShareProtocol::Webdav && r.enabled),
+        ftp: records
+            .iter()
+            .any(|r| r.protocol == ShareProtocol::Ftp && r.enabled),
+    };
     state.share_runtime.set_flags(flags);
     Ok(())
 }
@@ -217,13 +175,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn protocol_parses_aliases() {
+    fn protocol_parses_supported_aliases_and_rejects_nfs() {
         assert_eq!(
             ShareProtocol::parse("SMB").expect("smb"),
             ShareProtocol::Smb
         );
         assert_eq!(
-            ShareProtocol::parse("cifs").expect("cifs"),
+            ShareProtocol::parse("cifs").expect("smb"),
             ShareProtocol::Smb
         );
         assert_eq!(
@@ -234,24 +192,11 @@ mod tests {
             ShareProtocol::parse("ftp").expect("ftp"),
             ShareProtocol::Ftp
         );
-        assert_eq!(
-            ShareProtocol::parse("nfs").expect("nfs"),
-            ShareProtocol::Nfs
-        );
+        assert!(ShareProtocol::parse("nfs").is_err());
         assert!(ShareProtocol::parse("afp").is_err());
         assert_eq!(
             ShareProtocol::ALL.map(ShareProtocol::as_str),
-            ["smb", "webdav", "ftp", "nfs"]
+            ["smb", "webdav", "ftp"]
         );
-    }
-
-    #[test]
-    fn nfs_clients_rejects_option_injection() {
-        assert!(validate_nfs_clients("192.168.1.0/24 10.0.0.5").is_ok());
-        assert!(validate_nfs_clients("127.0.0.1/32 ::1/128").is_ok());
-        assert!(validate_nfs_clients("").is_err());
-        assert!(validate_nfs_clients("*").is_err());
-        assert!(validate_nfs_clients("10.0.0.0/8(rw)").is_err());
-        assert!(validate_nfs_clients("host\nno_root_squash").is_err());
     }
 }

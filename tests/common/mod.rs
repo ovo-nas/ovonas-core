@@ -221,14 +221,6 @@ impl MockHelper {
                                 message: None,
                             }),
                         ),
-                        RpcRequest::NfsApply(params) => ovonas_common::rpc::Response::ok(
-                            id,
-                            RpcResult::Nfs(ovonas_common::rpc::NfsApplyResult {
-                                config_path: "/tmp/ovonas-test.exports".to_owned(),
-                                reloaded: params.enabled,
-                                message: None,
-                            }),
-                        ),
                         RpcRequest::IdentityList(_) => ovonas_common::rpc::Response::ok(
                             id,
                             RpcResult::Identity(IdentityOperationResult::Listing(Vec::new())),

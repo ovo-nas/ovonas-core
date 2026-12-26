@@ -215,7 +215,7 @@ fn audit_module_condition(module: &str) -> Option<&'static str> {
         "storage" => Some("(action LIKE 'storage.%' OR action LIKE 'rpc.storage_%')"),
         "file" => Some("(action LIKE 'file.%' OR action LIKE 'rpc.file_%')"),
         "share" => Some(
-            "(action LIKE 'share.%' OR action LIKE 'rpc.smb_%' OR action LIKE 'rpc.nfs_%' \
+            "(action LIKE 'share.%' OR action LIKE 'rpc.smb_%' \
               OR action LIKE 'rpc.shares_%')",
         ),
         "user" => {
@@ -227,7 +227,7 @@ fn audit_module_condition(module: &str) -> Option<&'static str> {
         "system" => Some(
             "NOT (action LIKE 'auth.%' OR action LIKE 'storage.%' OR action LIKE 'rpc.storage_%' \
               OR action LIKE 'file.%' OR action LIKE 'rpc.file_%' \
-              OR action LIKE 'share.%' OR action LIKE 'rpc.smb_%' OR action LIKE 'rpc.nfs_%' \
+              OR action LIKE 'share.%' OR action LIKE 'rpc.smb_%' \
               OR action LIKE 'rpc.shares_%' OR action LIKE 'user.%' OR action LIKE 'group.%' \
               OR action LIKE 'rpc.identity_%' OR action LIKE 'app.%' OR action LIKE 'runtime.%' \
               OR action LIKE 'rpc.runtime_%')",

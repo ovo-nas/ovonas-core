@@ -108,7 +108,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     //     Helper 不可达时只告警，Core 仍然可以启动并显示降级状态。
     ovonas_core::identity_sync::reconcile(&state).await;
     ovonas_core::smb::apply_or_warn(&state, "startup").await;
-    ovonas_core::nfs::apply_or_warn(&state, "startup").await;
 
     // 5. 重启恢复：不自动重试任何任务。
     let interrupted = state.tasks.recover_interrupted().await?;
@@ -140,7 +139,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     ovonas_core::app::warn_if_missing_dist(&config.web.dist_dir);
 
-    // 6. 文件共享协议服务：按运行时开火热启动/停止 WebDAV 与 FTP（SMB/NFS 由
+    // 6. 文件共享协议服务：按运行时开关热启动/停止 WebDAV 与 FTP（SMB 由
     //    Helper 配置生成与重载）。文件 I/O 仍经 Helper，身份由登录解析为用户。
     ovonas_core::share_runtime::spawn(state.clone());
 

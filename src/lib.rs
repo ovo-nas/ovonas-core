@@ -28,7 +28,6 @@ pub mod ftp;
 pub mod identity_sync;
 pub mod installed_apps;
 pub mod linux_auth;
-pub mod nfs;
 pub mod registry;
 pub mod runtime_autostart;
 pub mod session;

@@ -1,4 +1,4 @@
-//! 文件共享四协议开关的 HTTP 契约测试。
+//! 文件共享三协议开关（SMB / WebDAV / FTP）的 HTTP 契约测试。
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 mod common;
@@ -27,7 +27,7 @@ async fn seed_pool(app: &TestApp, id: &str, name: &str, status: &str) {
 }
 
 #[tokio::test]
-async fn lists_four_protocols_and_toggles_each() {
+async fn lists_three_protocols_and_toggles_each() {
     let app = TestApp::new().await;
     seed_pool(
         &app,
@@ -48,13 +48,13 @@ async fn lists_four_protocols_and_toggles_each() {
     let list = app.get_with("/api/v1/shares", Some(&cookie), &[]).await;
     assert_eq!(list.status, StatusCode::OK, "{}", list.raw_body);
     let items = list.body["items"].as_array().expect("items");
-    assert_eq!(items.len(), 4);
+    assert_eq!(items.len(), 3);
     assert_eq!(
         items
             .iter()
             .map(|item| item["protocol"].as_str().expect("protocol"))
             .collect::<Vec<_>>(),
-        ["smb", "webdav", "ftp", "nfs"]
+        ["smb", "webdav", "ftp"]
     );
     for item in items {
         assert_eq!(item["enabled"], false);
@@ -62,11 +62,11 @@ async fn lists_four_protocols_and_toggles_each() {
         let pools = item["pools"].as_array().expect("pools");
         assert_eq!(pools.len(), 1);
         assert_eq!(pools[0]["pool_name"], "data");
+        assert!(item.get("nfs_clients").is_none());
     }
     assert_eq!(items[1]["scheme"], "http");
-    assert_eq!(items[3]["nfs_clients"], "127.0.0.1/32");
 
-    for protocol in ["webdav", "ftp", "smb", "nfs"] {
+    for protocol in ["webdav", "ftp", "smb"] {
         let enabled = app
             .patch_json(
                 &format!("/api/v1/shares/{protocol}"),
@@ -85,8 +85,7 @@ async fn lists_four_protocols_and_toggles_each() {
         let expected = match protocol {
             "smb" => ShareProtocol::Smb,
             "webdav" => ShareProtocol::Webdav,
-            "ftp" => ShareProtocol::Ftp,
-            _ => ShareProtocol::Nfs,
+            _ => ShareProtocol::Ftp,
         };
         assert!(app.state.share_runtime.is_enabled(expected));
 
@@ -102,6 +101,18 @@ async fn lists_four_protocols_and_toggles_each() {
         assert_eq!(disabled.body["enabled"], false);
         assert!(!app.state.share_runtime.is_enabled(expected));
     }
+
+    // NFS 已移除：接口明确拒绝，不出现在协议列表中。
+    let nfs = app
+        .patch_json(
+            "/api/v1/shares/nfs",
+            json!({ "enabled": true }),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+    assert_eq!(nfs.status, StatusCode::BAD_REQUEST);
+    assert_eq!(nfs.code(), codes::VALIDATION);
 
     // 重启后协议开关来自 SQLite；重新启动应用仍保持数据库中的值。
     let mut app = app;
@@ -119,52 +130,19 @@ async fn lists_four_protocols_and_toggles_each() {
 }
 
 #[tokio::test]
-async fn nfs_clients_validation_and_rbac() {
+async fn share_protocol_rbac() {
     let app = TestApp::new().await;
     let (cookie, csrf) = app.login_admin().await;
 
-    let bad = app
-        .patch_json(
-            "/api/v1/shares/nfs",
-            json!({ "enabled": true, "nfs_clients": "*(rw)" }),
-            Some(&cookie),
-            Some(&csrf),
-        )
-        .await;
-    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
-    assert_eq!(bad.code(), codes::VALIDATION);
-
-    let empty = app
-        .patch_json(
-            "/api/v1/shares/nfs",
-            json!({ "nfs_clients": "" }),
-            Some(&cookie),
-            Some(&csrf),
-        )
-        .await;
-    assert_eq!(empty.status, StatusCode::BAD_REQUEST);
-
-    let only_nfs = app
+    let missing = app
         .patch_json(
             "/api/v1/shares/webdav",
-            json!({ "nfs_clients": "192.168.1.0/24" }),
+            json!({}),
             Some(&cookie),
             Some(&csrf),
         )
         .await;
-    assert_eq!(only_nfs.status, StatusCode::BAD_REQUEST);
-
-    let valid = app
-        .patch_json(
-            "/api/v1/shares/nfs",
-            json!({ "enabled": true, "nfs_clients": "192.168.1.0/24 10.0.0.5" }),
-            Some(&cookie),
-            Some(&csrf),
-        )
-        .await;
-    assert_eq!(valid.status, StatusCode::OK, "{}", valid.raw_body);
-    assert_eq!(valid.body["nfs_clients"], "192.168.1.0/24 10.0.0.5");
-    assert_eq!(valid.body["pools"].as_array().unwrap().len(), 0);
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
 
     let viewer = app.login("viewer", common::VIEWER_PASSWORD).await;
     let denied = app.get_with("/api/v1/shares", Some(&viewer.0), &[]).await;

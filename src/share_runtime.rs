@@ -1,7 +1,7 @@
 //! 文件共享协议运行时开关与 WebDAV / FTP 服务热启停。
 //!
 //! 协议开关持久化在 `share_protocols` 表；这里持有内存中的 watch 状态：
-//! * SMB / NFS 由 Helper 配置生成与重载，开关直接传给 `smb::apply` / `nfs::apply`；
+//! * SMB 由 Helper 配置生成与重载，开关直接传给 `smb::apply`；
 //! * WebDAV / FTP 由本模块监听开关变化，在 Core 进程内启动或中止对应监听任务。
 
 use std::sync::Arc;
@@ -19,7 +19,6 @@ pub struct ShareFlags {
     pub smb: bool,
     pub webdav: bool,
     pub ftp: bool,
-    pub nfs: bool,
 }
 
 impl ShareFlags {
@@ -29,7 +28,6 @@ impl ShareFlags {
             ShareProtocol::Smb => self.smb,
             ShareProtocol::Webdav => self.webdav,
             ShareProtocol::Ftp => self.ftp,
-            ShareProtocol::Nfs => self.nfs,
         }
     }
 
@@ -38,7 +36,6 @@ impl ShareFlags {
             ShareProtocol::Smb => self.smb = enabled,
             ShareProtocol::Webdav => self.webdav = enabled,
             ShareProtocol::Ftp => self.ftp = enabled,
-            ShareProtocol::Nfs => self.nfs = enabled,
         }
     }
 }
@@ -65,7 +62,6 @@ impl ShareRuntime {
             smb: config.shares.smb_enabled,
             webdav: config.shares.webdav_enabled,
             ftp: config.shares.ftp_enabled,
-            nfs: config.shares.nfs_enabled,
         };
         let (tx, _rx) = watch::channel(flags);
         Self { tx: Arc::new(tx) }

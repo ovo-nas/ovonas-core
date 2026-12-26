@@ -10,7 +10,7 @@ ovoNAS Core：非特权 API 服务、会话与 RBAC、任务调度、文件与�
 - `storage/`：池记录仓储、计划编排、创建/导入/挂载/卸载/Scrub/在线扩容/销毁/擦除任务。
 - `storage_monitor/`：每 5 秒探测设备，成员盘丢失自动卸载并写主页告警；盘恢复后解除告警/状态。
 - `file_access.rs`：经 Helper 的分块文件读写/回收站/重命名/清理封装；Core 不直接碰用户数据。
-- `shares.rs`、`share_runtime.rs`、`smb.rs`、`nfs.rs`、`webdav.rs`、`ftp.rs`：四协议开关、自动暴露在线存储池、内置 WebDAV(HTTPS)/FTP(FTPS) 热启停与系统权限隔离。
+- `shares.rs`、`share_runtime.rs`、`smb.rs`、`webdav.rs`、`ftp.rs`：三协议开关（SMB / WebDAV / FTP）、自动暴露在线存储池、内置 WebDAV(HTTPS)/FTP(FTPS) 热启停与系统权限隔离。
 - `audit.rs`、`audit_archive.rs`：SQLite + JSONL 双写、过滤/分页/计数/清空；归档策略持久化、周期检查、JSONL 导出、SHA-256 与保留份数清理。
 - `settings.rs`：白名单设置校验与 Helper 落盘。
 - `api/network.rs` + `doh.rs`：网络配置 commit-confirm API 与本地 DoH（DNS over HTTPS）代理。

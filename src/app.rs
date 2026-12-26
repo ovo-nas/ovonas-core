@@ -46,7 +46,7 @@ pub struct AppState {
     pub config_path: Option<Arc<PathBuf>>,
     /// 首次安装引导的创建锁（防止并发创建两个“第一个管理员”）。
     pub setup_lock: Arc<tokio::sync::Mutex<()>>,
-    /// 文件共享四协议运行时开关（SMB / WebDAV / FTP / NFS）。
+    /// 文件共享三协议运行时开关（SMB / WebDAV / FTP）。
     pub share_runtime: crate::share_runtime::ShareRuntime,
 }
 
