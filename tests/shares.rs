@@ -24,11 +24,12 @@ async fn seed_pool(app: &TestApp) -> String {
 }
 
 #[tokio::test]
-async fn administrator_can_crud_shares() {
+async fn administrator_can_crud_simplified_shares() {
     let app = TestApp::new().await;
     let pool = seed_pool(&app).await;
     let (cookie, csrf) = app.login_admin().await;
 
+    // WebDAV 不再需要用户/组 ACL，也不再使用共享内子路径；旧字段即使传入也会被忽略。
     let created = app
         .post_json(
             "/api/v1/shares",
@@ -38,7 +39,8 @@ async fn administrator_can_crud_shares() {
                 "pool_id": pool,
                 "path": "movies",
                 "read_only": true,
-                "allowed_users": [1]
+                "allowed_users": [1],
+                "guest_ok": true
             }),
             Some(&cookie),
             Some(&csrf),
@@ -47,12 +49,21 @@ async fn administrator_can_crud_shares() {
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.raw_body);
     assert_eq!(created.body["name"], "media");
     assert_eq!(created.body["protocol"], "webdav");
-    assert_eq!(created.body["path"], "movies");
+    assert_eq!(created.body["path"], "");
+    assert!(created.body.get("allowed_users").is_none());
+    assert!(created.body.get("guest_ok").is_none());
     let id = created.body["id"].as_str().expect("id").to_owned();
 
     let list = app.get_with("/api/v1/shares", Some(&cookie), &[]).await;
     assert_eq!(list.status, StatusCode::OK);
     assert_eq!(list.body["items"].as_array().unwrap().len(), 1);
+    let services = list.body["services"].as_array().expect("services");
+    assert_eq!(services.len(), 4);
+    let webdav = services
+        .iter()
+        .find(|item| item["protocol"] == "webdav")
+        .expect("webdav status");
+    assert!(webdav["scheme"] == "https" || webdav["scheme"] == "http");
 
     let updated = app
         .patch_json(
@@ -81,6 +92,7 @@ async fn administrator_can_crud_shares() {
         )
         .await;
     assert_eq!(nfs.status, StatusCode::CREATED, "{}", nfs.raw_body);
+    assert_eq!(nfs.body["path"], "movies");
     assert_eq!(nfs.body["nfs_clients"], "192.168.1.0/24 10.0.0.5");
 
     let bad_clients = app
@@ -131,21 +143,36 @@ async fn share_validation_and_rbac() {
         .await;
     assert_eq!(bad.status, StatusCode::BAD_REQUEST);
 
-    let empty_acl = app
+    // 非 NFS 不需要 ACL，创建应直接成功并归一化为池根入口。
+    let smb = app
         .post_json(
             "/api/v1/shares",
             json!({
-                "name": "emptyacl",
-                "protocol": "webdav",
-                "pool_id": pool,
-                "path": "movies"
+                "name": "smbroot",
+                "protocol": "smb",
+                "pool_id": pool
             }),
             Some(&cookie),
             Some(&csrf),
         )
         .await;
-    assert_eq!(empty_acl.status, StatusCode::BAD_REQUEST);
-    assert_eq!(empty_acl.code(), codes::VALIDATION);
+    assert_eq!(smb.status, StatusCode::CREATED, "{}", smb.raw_body);
+    assert_eq!(smb.body["path"], "");
+
+    let nfs_missing_clients = app
+        .post_json(
+            "/api/v1/shares",
+            json!({
+                "name": "nfsnoclients",
+                "protocol": "nfs",
+                "pool_id": pool
+            }),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+    assert_eq!(nfs_missing_clients.status, StatusCode::BAD_REQUEST);
+    assert_eq!(nfs_missing_clients.code(), codes::VALIDATION);
 
     let viewer = app.login("viewer", common::VIEWER_PASSWORD).await;
     let denied = app.get_with("/api/v1/shares", Some(&viewer.0), &[]).await;

@@ -85,33 +85,6 @@ pub async fn metrics(
     }
 }
 
-/// `GET /api/v1/network`
-#[utoipa::path(
-    get,
-    path = "/api/v1/network",
-    tag = "system",
-    responses(
-        (status = 200, description = "接口、地址、默认网关与 DNS（只读）", body = crate::api::dto::NetworkInfoView),
-        (status = 401, description = "未认证", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
-        (status = 503, description = "Helper 不可用", body = crate::api::dto::ProblemDoc, content_type = "application/problem+json"),
-    )
-)]
-pub async fn network(
-    auth: AuthUser,
-    State(state): State<AppState>,
-) -> Result<Json<crate::api::dto::NetworkInfoView>, ApiError> {
-    auth.require(Permission::SystemView)?;
-
-    let request = Request::new(RpcRequest::GetNetworkInfo(
-        ovonas_common::rpc::GetNetworkInfoParams {},
-    ));
-    match state.helper.call(&request).await? {
-        RpcResult::NetworkInfo(info) => Ok(Json(info.into())),
-        RpcResult::Denied(problem) => Err(ApiError::from_problem(problem)),
-        other => Err(unexpected("get_network_info", &other)),
-    }
-}
-
 /// `GET /api/v1/services`
 #[utoipa::path(
     get,

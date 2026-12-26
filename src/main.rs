@@ -127,6 +127,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ovonas_core::runtime_autostart::spawn(state.clone());
     // 审计归档策略周期检查（达到阈值时入队本地归档任务）。
     ovonas_core::audit_archive::spawn(state.clone());
+    // 网络配置选择 DoH 时启动本地回环 DNS-over-HTTPS 代理（配置热切换）。
+    ovonas_core::doh::spawn();
 
     ovonas_core::app::warn_if_missing_dist(&config.web.dist_dir);
 

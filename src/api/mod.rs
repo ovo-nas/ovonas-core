@@ -14,6 +14,7 @@ pub mod dto;
 pub mod files;
 pub mod groups;
 pub mod health;
+pub mod network;
 pub mod openapi;
 pub mod runtime;
 pub mod settings;
@@ -26,7 +27,7 @@ pub mod users;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 
 use crate::app::AppState;
 use crate::error::ApiError;
@@ -109,7 +110,10 @@ pub fn router() -> Router<AppState> {
         .route("/runtime/install", post(runtime::install_runtime))
         .route("/system/info", get(system::system_info))
         .route("/system/metrics", get(system::metrics))
-        .route("/network", get(system::network))
+        .route("/network", get(network::get_network))
+        .route("/network/config", put(network::configure_network))
+        .route("/network/confirm", post(network::confirm_network))
+        .route("/network/rollback", post(network::rollback_network))
         .route("/services", get(system::services))
         .route("/dependencies", get(system::dependencies))
         .route("/users/next-host-ids", get(users::next_host_ids))
@@ -228,6 +232,9 @@ pub(crate) fn rpc_result_kind(result: &ovonas_common::rpc::RpcResult) -> &'stati
         RpcResult::TicketAccepted(_) => "ticket_accepted",
         RpcResult::SystemMetrics(_) => "system_metrics",
         RpcResult::NetworkInfo(_) => "network_info",
+        RpcResult::NetworkConfigured(_) => "network_configured",
+        RpcResult::NetworkConfirmed(_) => "network_confirmed",
+        RpcResult::NetworkRolledBack(_) => "network_rolled_back",
         RpcResult::ServiceStatus(_) => "service_status",
         RpcResult::Dependencies(_) => "dependencies",
         RpcResult::StorageDevices(_) => "storage_devices",

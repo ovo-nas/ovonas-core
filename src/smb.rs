@@ -9,33 +9,10 @@ use ovonas_common::rpc::{
     Request, RpcRequest, RpcResult, SmbApplyParams, SmbApplyResult, SmbSetPasswordParams,
     SmbShareSpec,
 };
-use sqlx::Row;
 
 use crate::app::AppState;
 use crate::error::ApiError;
 use crate::shares::{self, ShareProtocol};
-
-async fn host_uid(state: &AppState, user_id: i64) -> Option<u32> {
-    let row = sqlx::query("SELECT host_uid FROM users WHERE id = ?1 AND disabled = 0")
-        .bind(user_id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()??;
-    row.try_get::<Option<i64>, _>("host_uid")
-        .ok()?
-        .and_then(|value| u32::try_from(value).ok())
-}
-
-async fn group_gid(state: &AppState, group_id: i64) -> Option<u32> {
-    let row = sqlx::query("SELECT gid FROM groups WHERE id = ?1")
-        .bind(group_id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()??;
-    row.try_get::<i64, _>("gid")
-        .ok()
-        .and_then(|value| u32::try_from(value).ok())
-}
 
 /// 重新生成并应用 SMB 配置。
 pub async fn apply(state: &AppState) -> Result<SmbApplyResult, ApiError> {
@@ -47,33 +24,13 @@ pub async fn apply(state: &AppState) -> Result<SmbApplyResult, ApiError> {
                 continue;
             }
             let pool = state.storage.get(share.pool_id).await?;
-            let path = if share.path.is_empty() {
-                pool.mount_path.clone()
-            } else {
-                Path::new(&pool.mount_path)
-                    .join(&share.path)
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            let mut allowed_uids = Vec::new();
-            for user_id in &share.allowed_users {
-                if let Some(uid) = host_uid(state, *user_id).await {
-                    allowed_uids.push(uid);
-                }
-            }
-            let mut allowed_gids = Vec::new();
-            for group_id in &share.allowed_groups {
-                if let Some(gid) = group_gid(state, *group_id).await {
-                    allowed_gids.push(gid);
-                }
-            }
+            // SMB 共享始终以存储池根为入口：登录用户以宿主机身份访问，
+            // 只能进入个人 UUID 目录（0700）与有权限的文件，不再配置共享级 ACL。
+            let path = Path::new(&pool.mount_path).to_string_lossy().into_owned();
             specs.push(SmbShareSpec {
                 name: share.name,
                 path,
                 read_only: share.read_only,
-                guest_ok: share.guest_ok,
-                allowed_uids,
-                allowed_gids,
                 comment: share.comment,
             });
         }

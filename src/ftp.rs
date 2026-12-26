@@ -228,27 +228,6 @@ async fn load_share(state: &AppState, name: &str) -> Result<ShareRecord, FtpErro
         .ok_or_else(|| FtpError::from(ErrorKind::PermanentDirectoryNotAvailable))
 }
 
-async fn can_access(state: &AppState, share: &ShareRecord, user_id: i64) -> bool {
-    if share.allowed_users.is_empty() && share.allowed_groups.is_empty() {
-        return false;
-    }
-    if share.allowed_users.contains(&user_id) {
-        return true;
-    }
-    if share.allowed_groups.is_empty() {
-        return false;
-    }
-    let groups: Vec<i64> =
-        sqlx::query_scalar("SELECT group_id FROM group_members WHERE user_id = ?1")
-            .bind(user_id)
-            .fetch_all(&state.db)
-            .await
-            .unwrap_or_default();
-    groups
-        .iter()
-        .any(|group| share.allowed_groups.contains(group))
-}
-
 async fn resolve(state: &AppState, user: &FtpUser, path: &Path) -> Result<Target, FtpError> {
     let raw = path.to_string_lossy();
     let mut parts = raw.trim_matches('/').splitn(2, '/');
@@ -261,13 +240,10 @@ async fn resolve(state: &AppState, user: &FtpUser, path: &Path) -> Result<Target
         return Err(FtpError::from(ErrorKind::PermissionDenied));
     }
     let share = load_share(state, share_name).await?;
-    if !can_access(state, &share, user.id).await {
-        return Err(FtpError::from(ErrorKind::PermissionDenied));
-    }
+    // 不按共享级 ACL/子目录限制；文件访问由 Helper 按当前用户 UUID 目录隔离。
     let access = FileAccess::for_user(state, user.id, &share.pool_id.to_string())
         .await
-        .map_err(|error| error_to_ftp(&error, ErrorKind::PermanentFileNotAvailable))?
-        .with_base(&share.path);
+        .map_err(|error| error_to_ftp(&error, ErrorKind::PermanentFileNotAvailable))?;
     Ok(Target {
         access,
         read_only: share.read_only,
@@ -328,7 +304,7 @@ impl StorageBackend<FtpUser> for ShareBackend {
                 .map_err(|error| error_to_ftp(&error, ErrorKind::PermanentDirectoryNotAvailable))?;
             let mut items = Vec::new();
             for share in all {
-                if share.enabled && can_access(&self.state, &share, user.id).await {
+                if share.enabled {
                     items.push(Fileinfo {
                         path: PathBuf::from(format!("/{}", share.name)),
                         metadata: FtpMeta::virtual_dir(format!("/{}", share.name)),

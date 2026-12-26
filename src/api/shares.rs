@@ -25,14 +25,13 @@ pub struct ShareView {
     pub name: String,
     pub protocol: String,
     pub pool_id: String,
+    /// 仅 NFS 使用；SMB / WebDAV / FTP 恒为空（池根入口 + 系统权限隔离）。
     pub path: String,
     pub read_only: bool,
-    pub guest_ok: bool,
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
-    pub allowed_users: Vec<i64>,
-    pub allowed_groups: Vec<i64>,
+    /// 仅 NFS 使用。
     pub nfs_clients: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
@@ -47,11 +46,8 @@ impl From<ShareRecord> for ShareView {
             pool_id: record.pool_id.to_string(),
             path: record.path,
             read_only: record.read_only,
-            guest_ok: record.guest_ok,
             enabled: record.enabled,
             comment: record.comment,
-            allowed_users: record.allowed_users,
-            allowed_groups: record.allowed_groups,
             nfs_clients: record.nfs_clients,
             created_at: record.created_at,
             updated_at: record.updated_at,
@@ -59,9 +55,110 @@ impl From<ShareRecord> for ShareView {
     }
 }
 
+/// 共享协议服务入口（供 UI 展示访问地址与 HTTPS 状态）。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ShareServiceView {
+    pub protocol: String,
+    pub enabled: bool,
+    /// `smb` / `https` / `http` / `ftps` / `ftp` / `nfs`
+    pub scheme: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    pub tls: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ShareList {
     pub items: Vec<ShareView>,
+    pub services: Vec<ShareServiceView>,
+}
+
+fn bind_port(bind: &str, default: u16) -> u16 {
+    bind.rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .unwrap_or(default)
+}
+
+fn share_services(state: &AppState) -> Vec<ShareServiceView> {
+    let host = state.config.server.hostname.trim();
+    let host = if host.is_empty() {
+        "ovonas.local"
+    } else {
+        host
+    };
+    let tls = state.config.server.tls.enabled;
+    let smb_enabled = state.config.shares.smb_enabled;
+    let webdav_enabled = state.config.shares.webdav_enabled;
+    let ftp_enabled = state.config.shares.ftp_enabled;
+    let nfs_enabled = state.config.shares.nfs_enabled;
+
+    let webdav_port = bind_port(&state.config.shares.webdav_bind, 8080);
+    let webdav_scheme = if tls { "https" } else { "http" };
+    let ftp_port = bind_port(&state.config.shares.ftp_bind, 2121);
+    let ftp_scheme = if tls { "ftps" } else { "ftp" };
+
+    vec![
+        ShareServiceView {
+            protocol: "smb".to_owned(),
+            enabled: smb_enabled,
+            scheme: "smb".to_owned(),
+            bind: None,
+            endpoint: smb_enabled.then(|| format!("smb://{host}")),
+            tls: false,
+            detail: Some(if smb_enabled {
+                "Samba 认证后按系统权限访问；每个用户只能进入自己的 UUID 目录".to_owned()
+            } else {
+                "未启用 SMB 服务".to_owned()
+            }),
+        },
+        ShareServiceView {
+            protocol: "webdav".to_owned(),
+            enabled: webdav_enabled,
+            scheme: webdav_scheme.to_owned(),
+            bind: Some(state.config.shares.webdav_bind.clone()),
+            endpoint: webdav_enabled.then(|| format!("{webdav_scheme}://{host}:{webdav_port}")),
+            tls,
+            detail: Some(if !webdav_enabled {
+                "未启用 WebDAV 服务".to_owned()
+            } else if tls {
+                "WebDAV over HTTPS（复用 server.tls 证书）".to_owned()
+            } else {
+                "当前为明文 HTTP；在 config.toml 启用 [server.tls] 后自动切换为 HTTPS".to_owned()
+            }),
+        },
+        ShareServiceView {
+            protocol: "ftp".to_owned(),
+            enabled: ftp_enabled,
+            scheme: ftp_scheme.to_owned(),
+            bind: Some(state.config.shares.ftp_bind.clone()),
+            endpoint: ftp_enabled.then(|| format!("{ftp_scheme}://{host}:{ftp_port}")),
+            tls,
+            detail: Some(if !ftp_enabled {
+                "未启用 FTP 服务".to_owned()
+            } else if tls {
+                "显式/隐式 FTPS：控制与数据通道强制 TLS".to_owned()
+            } else {
+                "当前为明文 FTP；在 config.toml 启用 [server.tls] 后自动切换为 FTPS".to_owned()
+            }),
+        },
+        ShareServiceView {
+            protocol: "nfs".to_owned(),
+            enabled: nfs_enabled,
+            scheme: "nfs".to_owned(),
+            bind: None,
+            endpoint: nfs_enabled.then(|| format!("nfs://{host}/")),
+            tls: false,
+            detail: Some(if nfs_enabled {
+                "NFS 导出按客户端 CIDR 授权（AUTH_SYS 不做用户级过滤）".to_owned()
+            } else {
+                "未启用 NFS 服务".to_owned()
+            }),
+        },
+    ]
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,16 +175,10 @@ pub struct CreateShareRequest {
     pub path: String,
     #[serde(default)]
     pub read_only: bool,
-    #[serde(default)]
-    pub guest_ok: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub comment: Option<String>,
-    #[serde(default)]
-    pub allowed_users: Vec<i64>,
-    #[serde(default)]
-    pub allowed_groups: Vec<i64>,
     #[serde(default)]
     pub nfs_clients: Option<String>,
 }
@@ -101,11 +192,8 @@ pub struct UpdateShareRequest {
     pub name: Option<String>,
     pub path: Option<String>,
     pub read_only: Option<bool>,
-    pub guest_ok: Option<bool>,
     pub enabled: Option<bool>,
     pub comment: Option<String>,
-    pub allowed_users: Option<Vec<i64>>,
-    pub allowed_groups: Option<Vec<i64>>,
     pub nfs_clients: Option<String>,
 }
 
@@ -141,6 +229,7 @@ pub async fn list_shares(
     let items = shares::list(&state.db, protocol).await?;
     Ok(Json(ShareList {
         items: items.into_iter().map(ShareView::from).collect(),
+        services: share_services(&state),
     }))
 }
 
@@ -174,11 +263,8 @@ pub async fn create_share(
             pool_id: parse_pool(&payload.pool_id)?,
             path: payload.path,
             read_only: payload.read_only,
-            guest_ok: payload.guest_ok,
             enabled: payload.enabled,
             comment: payload.comment,
-            allowed_users: payload.allowed_users,
-            allowed_groups: payload.allowed_groups,
             nfs_clients: payload.nfs_clients.unwrap_or_default(),
         },
     )
@@ -246,11 +332,8 @@ pub async fn update_share(
             name: payload.name,
             path: payload.path,
             read_only: payload.read_only,
-            guest_ok: payload.guest_ok,
             enabled: payload.enabled,
             comment: payload.comment,
-            allowed_users: payload.allowed_users,
-            allowed_groups: payload.allowed_groups,
             nfs_clients: payload.nfs_clients,
         },
     )

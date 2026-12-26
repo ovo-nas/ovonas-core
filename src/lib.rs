@@ -21,6 +21,7 @@ pub mod audit_archive;
 pub mod catalog;
 pub mod clock;
 pub mod db;
+pub mod doh;
 pub mod error;
 pub mod file_access;
 pub mod ftp;

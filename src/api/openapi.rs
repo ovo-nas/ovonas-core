@@ -6,7 +6,7 @@ use axum::Json;
 use utoipa::OpenApi;
 
 use crate::api::{
-    audit, auth, dto, groups, health, settings, shares, storage, system, tasks, users,
+    audit, auth, dto, groups, health, network, settings, shares, storage, system, tasks, users,
 };
 
 /// 聚合所有 handler 的 OpenAPI 文档。
@@ -27,7 +27,10 @@ use crate::api::{
         health::health,
         system::system_info,
         system::metrics,
-        system::network,
+        network::get_network,
+        network::configure_network,
+        network::confirm_network,
+        network::rollback_network,
         system::services,
         system::dependencies,
         users::list_users,
@@ -93,6 +96,7 @@ use crate::api::{
         dto::CreateGroupRequest,
         shares::ShareView,
         shares::ShareList,
+        shares::ShareServiceView,
         shares::CreateShareRequest,
         shares::UpdateShareRequest,
         dto::SystemMetricsView,
@@ -104,6 +108,14 @@ use crate::api::{
         dto::NetworkInfoView,
         dto::NetworkInterfaceView,
         dto::InterfaceAddressView,
+        dto::NetworkGatewayView,
+        dto::NetworkInterfaceConfigView,
+        dto::NetworkDnsConfigView,
+        dto::NetworkConfigView,
+        dto::NetworkPendingChangeView,
+        dto::NetworkConfigureResultView,
+        dto::NetworkConfirmResultView,
+        dto::NetworkRollbackResultView,
         dto::ServiceStatusListView,
         dto::ServiceStatusView,
         dto::DependencyReportView,

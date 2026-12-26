@@ -189,12 +189,10 @@ async fn handle(State(state): State<AppState>, request: Request) -> Response {
         Ok(share) => share,
         Err(status) => return (status, "共享不存在或已停用\n").into_response(),
     };
-    if !allowed(&state, &share, user.id).await {
-        return (StatusCode::FORBIDDEN, "无权访问该共享\n").into_response();
-    }
-
+    // 不再按用户/组或共享内路径做限制：WebDAV 统一映射到存储池根，Helper 按
+    // 登录用户的 UUID 目录自动隔离，用户只能看到自己的文件夹。
     let access = match FileAccess::for_user(&state, user.id, &share.pool_id.to_string()).await {
-        Ok(access) => access.with_base(&share.path),
+        Ok(access) => access,
         Err(error) => return problem_response(error),
     };
     let fs = ShareFs {
@@ -202,7 +200,7 @@ async fn handle(State(state): State<AppState>, request: Request) -> Response {
         read_only: share.read_only,
         state: state.clone(),
         pool_id: share.pool_id.to_string(),
-        base: share.path.trim().trim_matches('/').to_owned(),
+        base: String::new(),
     };
     let prefix = format!("/{share_name}");
     let dav = DavHandler::builder()
@@ -307,27 +305,6 @@ async fn find_share(state: &AppState, name: &str) -> Result<ShareRecord, StatusC
         .into_iter()
         .find(|share| share.name == name && share.enabled)
         .ok_or(StatusCode::NOT_FOUND)
-}
-
-async fn allowed(state: &AppState, share: &ShareRecord, user_id: i64) -> bool {
-    if share.allowed_users.is_empty() && share.allowed_groups.is_empty() {
-        return false;
-    }
-    if share.allowed_users.contains(&user_id) {
-        return true;
-    }
-    if share.allowed_groups.is_empty() {
-        return false;
-    }
-    let groups: Vec<i64> =
-        sqlx::query_scalar("SELECT group_id FROM group_members WHERE user_id = ?1")
-            .bind(user_id)
-            .fetch_all(&state.db)
-            .await
-            .unwrap_or_default();
-    groups
-        .iter()
-        .any(|group| share.allowed_groups.contains(group))
 }
 
 fn problem_response(error: ApiError) -> Response {

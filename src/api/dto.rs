@@ -611,6 +611,205 @@ pub struct NetworkInterfaceView {
     pub up: bool,
     pub loopback: bool,
     pub addresses: Vec<InterfaceAddressView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_mbps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplex: Option<String>,
+    #[serde(default)]
+    pub oper_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<bool>,
+}
+
+impl From<ovonas_common::rpc::NetworkInterface> for NetworkInterfaceView {
+    fn from(item: ovonas_common::rpc::NetworkInterface) -> Self {
+        Self {
+            name: item.name,
+            mac: item.mac,
+            up: item.up,
+            loopback: item.loopback,
+            addresses: item
+                .addresses
+                .into_iter()
+                .map(|address| InterfaceAddressView {
+                    address: address.address,
+                    prefix_len: address.prefix_len,
+                    family: address.family,
+                })
+                .collect(),
+            mtu: item.mtu,
+            speed_mbps: item.speed_mbps,
+            duplex: item.duplex,
+            oper_state: item.oper_state,
+            carrier: item.carrier,
+        }
+    }
+}
+
+/// 网关/多网关条目。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NetworkGatewayView {
+    pub interface: String,
+    pub family: String,
+    pub gateway: String,
+    pub metric: u32,
+}
+
+impl From<ovonas_common::rpc::NetworkGateway> for NetworkGatewayView {
+    fn from(value: ovonas_common::rpc::NetworkGateway) -> Self {
+        Self {
+            interface: value.interface,
+            family: value.family,
+            gateway: value.gateway,
+            metric: value.metric,
+        }
+    }
+}
+
+impl From<NetworkGatewayView> for ovonas_common::rpc::NetworkGateway {
+    fn from(value: NetworkGatewayView) -> Self {
+        Self {
+            interface: value.interface,
+            family: value.family,
+            gateway: value.gateway,
+            metric: value.metric,
+        }
+    }
+}
+
+/// 接口持久化配置。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NetworkInterfaceConfigView {
+    pub name: String,
+    pub mtu: u32,
+    pub ipv4_mode: String,
+    #[serde(default)]
+    pub ipv4_addresses: Vec<String>,
+    pub ipv6_mode: String,
+    #[serde(default)]
+    pub ipv6_addresses: Vec<String>,
+}
+
+impl From<ovonas_common::rpc::NetworkInterfaceConfig> for NetworkInterfaceConfigView {
+    fn from(value: ovonas_common::rpc::NetworkInterfaceConfig) -> Self {
+        Self {
+            name: value.name,
+            mtu: value.mtu,
+            ipv4_mode: value.ipv4_mode,
+            ipv4_addresses: value.ipv4_addresses,
+            ipv6_mode: value.ipv6_mode,
+            ipv6_addresses: value.ipv6_addresses,
+        }
+    }
+}
+
+impl From<NetworkInterfaceConfigView> for ovonas_common::rpc::NetworkInterfaceConfig {
+    fn from(value: NetworkInterfaceConfigView) -> Self {
+        Self {
+            name: value.name,
+            mtu: value.mtu,
+            ipv4_mode: value.ipv4_mode,
+            ipv4_addresses: value.ipv4_addresses,
+            ipv6_mode: value.ipv6_mode,
+            ipv6_addresses: value.ipv6_addresses,
+        }
+    }
+}
+
+/// DNS 配置。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NetworkDnsConfigView {
+    pub mode: String,
+    #[serde(default)]
+    pub servers: Vec<String>,
+    #[serde(default)]
+    pub search_domains: Vec<String>,
+    pub encryption: String,
+    #[serde(default)]
+    pub tls_hostname: String,
+    #[serde(default)]
+    pub doh_provider: String,
+}
+
+impl From<ovonas_common::rpc::NetworkDnsConfig> for NetworkDnsConfigView {
+    fn from(value: ovonas_common::rpc::NetworkDnsConfig) -> Self {
+        Self {
+            mode: value.mode,
+            servers: value.servers,
+            search_domains: value.search_domains,
+            encryption: value.encryption,
+            tls_hostname: value.tls_hostname,
+            doh_provider: value.doh_provider,
+        }
+    }
+}
+
+impl From<NetworkDnsConfigView> for ovonas_common::rpc::NetworkDnsConfig {
+    fn from(value: NetworkDnsConfigView) -> Self {
+        Self {
+            mode: value.mode,
+            servers: value.servers,
+            search_domains: value.search_domains,
+            encryption: value.encryption,
+            tls_hostname: value.tls_hostname,
+            doh_provider: value.doh_provider,
+        }
+    }
+}
+
+/// 完整网络配置（请求体与状态视图共用同一形状）。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NetworkConfigView {
+    pub interfaces: Vec<NetworkInterfaceConfigView>,
+    #[serde(default)]
+    pub gateways: Vec<NetworkGatewayView>,
+    pub dns: NetworkDnsConfigView,
+    pub performance_mode: String,
+}
+
+impl From<ovonas_common::rpc::NetworkConfig> for NetworkConfigView {
+    fn from(value: ovonas_common::rpc::NetworkConfig) -> Self {
+        Self {
+            interfaces: value
+                .interfaces
+                .into_iter()
+                .map(NetworkInterfaceConfigView::from)
+                .collect(),
+            gateways: value
+                .gateways
+                .into_iter()
+                .map(NetworkGatewayView::from)
+                .collect(),
+            dns: value.dns.into(),
+            performance_mode: value.performance_mode,
+        }
+    }
+}
+
+impl From<NetworkConfigView> for ovonas_common::rpc::NetworkConfig {
+    fn from(value: NetworkConfigView) -> Self {
+        Self {
+            interfaces: value
+                .interfaces
+                .into_iter()
+                .map(ovonas_common::rpc::NetworkInterfaceConfig::from)
+                .collect(),
+            gateways: value.gateways.into_iter().map(Into::into).collect(),
+            dns: value.dns.into(),
+            performance_mode: value.performance_mode,
+        }
+    }
+}
+
+/// 待确认的网络变更。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NetworkPendingChangeView {
+    pub change_id: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub config: NetworkConfigView,
 }
 
 /// 网络信息。
@@ -624,6 +823,16 @@ pub struct NetworkInfoView {
     pub gateway_interface: Option<String>,
     pub dns_servers: Vec<String>,
     pub search_domains: Vec<String>,
+    #[serde(default)]
+    pub gateways: Vec<NetworkGatewayView>,
+    #[serde(default)]
+    pub dns_over_tls: bool,
+    #[serde(default)]
+    pub dns_encryption: String,
+    pub performance_mode: String,
+    pub config: NetworkConfigView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_change: Option<NetworkPendingChangeView>,
 }
 
 impl From<ovonas_common::rpc::NetworkInfo> for NetworkInfoView {
@@ -633,28 +842,69 @@ impl From<ovonas_common::rpc::NetworkInfo> for NetworkInfoView {
             interfaces: value
                 .interfaces
                 .into_iter()
-                .map(|item| NetworkInterfaceView {
-                    name: item.name,
-                    mac: item.mac,
-                    up: item.up,
-                    loopback: item.loopback,
-                    addresses: item
-                        .addresses
-                        .into_iter()
-                        .map(|address| InterfaceAddressView {
-                            address: address.address,
-                            prefix_len: address.prefix_len,
-                            family: address.family,
-                        })
-                        .collect(),
-                })
+                .map(NetworkInterfaceView::from)
                 .collect(),
             default_gateway: value.default_gateway,
             gateway_interface: value.gateway_interface,
             dns_servers: value.dns_servers,
             search_domains: value.search_domains,
+            gateways: value
+                .gateways
+                .into_iter()
+                .map(NetworkGatewayView::from)
+                .collect(),
+            dns_over_tls: value.dns_over_tls,
+            dns_encryption: value.dns_encryption,
+            performance_mode: value.performance_mode,
+            config: value.config.into(),
+            pending_change: value
+                .pending_change
+                .map(|pending| NetworkPendingChangeView {
+                    change_id: pending.change_id,
+                    created_at: pending.created_at,
+                    expires_at: pending.expires_at,
+                    config: pending.config.into(),
+                }),
         }
     }
+}
+
+/// 网络配置应用结果。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NetworkConfigureResultView {
+    pub change_id: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub config: NetworkConfigView,
+    #[serde(default)]
+    pub changed_interfaces: Vec<String>,
+}
+
+impl From<ovonas_common::rpc::NetworkConfigureResult> for NetworkConfigureResultView {
+    fn from(value: ovonas_common::rpc::NetworkConfigureResult) -> Self {
+        Self {
+            change_id: value.change_id,
+            created_at: value.created_at,
+            expires_at: value.expires_at,
+            config: value.config.into(),
+            changed_interfaces: value.changed_interfaces,
+        }
+    }
+}
+
+/// 确认结果。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NetworkConfirmResultView {
+    pub change_id: String,
+    pub confirmed: bool,
+}
+
+/// 回滚结果。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NetworkRollbackResultView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_id: Option<String>,
+    pub rolled_back: bool,
 }
 
 /// systemd 单元状态。
